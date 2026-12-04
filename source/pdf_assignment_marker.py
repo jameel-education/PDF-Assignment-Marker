@@ -1,4 +1,4 @@
-"""PDF Assignment Marker 11.1.2 — offline Windows PDF annotation, PySide6 and PyMuPDF.
+"""PDF Assignment Marker 11.1.3 — offline Windows PDF annotation, PySide6 and PyMuPDF.
 
 Strokes remain editable during this session; saving creates a new annotated PDF.
 """
@@ -267,6 +267,9 @@ class Stroke:
     text_width: float = 0.0  # User-sized text box width in PDF-page units
     text_height: float = 0.0  # User-sized text box height in PDF-page units
     font_family: str = "Segoe UI"
+    area_rect: tuple = ()
+    mark_id: str = ""
+    linked_source: str = ""
 
 
 def qt_pixmap(page, scale):
@@ -393,7 +396,9 @@ class GrowingTextEdit(QPlainTextEdit):
         self.setStyleSheet('QPlainTextEdit {background:rgba(255,255,245,235); '
                            f'color:{QColor(mark.color).name()}; '
                            f'font-family:"{mark.font_family}"; font-size:{editor_px}px; '
-                           'border:2px dashed #2982d4; border-radius:4px; padding:3px;}')
+                            + ('border:1px dashed #2982d4; border-radius:2px; padding:1px;}'
+                            if mark.tool == 'Marks' else
+                            'border:2px dashed #2982d4; border-radius:4px; padding:3px;}'))
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         font = annotation_font(mark.text, family=mark.font_family)
@@ -401,6 +406,8 @@ class GrowingTextEdit(QPlainTextEdit):
         self._fixed_font = font
         self.setFont(font)
         self.document().setDefaultFont(font)
+        if mark.tool == 'Marks':
+            self.document().setDocumentMargin(1.0)
         # Explicit palette colour also applies to cursor-created paragraphs.
         pal = self.palette()
         pal.setColor(QPalette.ColorRole.Text, QColor(mark.color))
@@ -507,10 +514,14 @@ class GrowingTextEdit(QPlainTextEdit):
             zoom = max(0.01, getattr(self.canvas, 'scale', self.canvas.app.zoom))
             anchor_x = round(self.mark.points[0][0] * zoom)
             anchor_y = round(self.mark.points[0][1] * zoom)
-            # Compact fixed comment box: 180 x 65 PDF-page units at normal zoom.
-            # Neither dimension depends on the number or length of typed lines.
-            wanted_width = round((self._manual_width or 180.0) * zoom)
-            wanted_height = round((self._manual_height or 65.0) * zoom)
+            # New comments start at about twenty characters by two lines.
+            # Existing manually sized boxes keep their stored PDF dimensions.
+            fm = QFontMetricsF(self.font())
+            inset = 2 * self.document().documentMargin() + 10
+            wanted_width = (round(self._manual_width * zoom) if self._manual_width
+                            else math.ceil(20 * fm.averageCharWidth() + inset))
+            wanted_height = (round(self._manual_height * zoom) if self._manual_height
+                             else math.ceil(2 * max(fm.height(), fm.lineSpacing()) + inset))
             available_width = (anchor_x if self._existing_right_anchor
                                else self.canvas.width() - anchor_x) - 8
             width = max(45, min(wanted_width, max(45, available_width)))
@@ -593,7 +604,9 @@ class GrowingTextEdit(QPlainTextEdit):
         self.setStyleSheet('QPlainTextEdit {background:rgba(255,255,245,235); '
                            f'color:{QColor(mark.color).name()}; '
                            f'font-family:"{mark.font_family}"; font-size:{px}px; '
-                           'border:2px dashed #2982d4; border-radius:4px; padding:3px;}')
+                            + ('border:1px dashed #2982d4; border-radius:2px; padding:1px;}'
+                            if mark.tool == 'Marks' else
+                            'border:2px dashed #2982d4; border-radius:4px; padding:3px;}'))
         self.setFont(font)
         self.document().setDefaultFont(font)
         pal = self.palette()
@@ -616,7 +629,61 @@ class GrowingTextEdit(QPlainTextEdit):
             QTimer.singleShot(250, lambda canvas=self.canvas: setattr(canvas, '_suppress_marks_click', False))
         self.canvas.finish_editor()
 
-class PartMarksEdit(GrowingTextEdit):
+class NumericPartMarksInput:
+    """Reject invalid input before it reaches either Part Marks document."""
+
+    def _numeric_candidate_ok(self, inserted):
+        cursor = self.textCursor()
+        current = self.toPlainText()
+        candidate = current[:cursor.selectionStart()] + inserted + current[cursor.selectionEnd():]
+        return (re.fullmatch(r'[0-9]*\.?[0-9]*', candidate) is not None
+                and len(candidate.replace('.', '')) <= 4)
+
+    def keyPressEvent(self, event):
+        # Preserve navigation, deletion, clipboard shortcuts and ordinary
+        # editing commands; reject printable non-numeric input and newlines.
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            value = self.toPlainText()
+            if not value or (re.fullmatch(r'[0-9]+(?:\.[0-9]*)?|\.[0-9]+', value)
+                             and Decimal(value) <= Decimal('10000')):
+                canvas = self.canvas
+                canvas.finish_editor()
+                canvas._suppress_marks_click = False
+                canvas.setFocus(Qt.FocusReason.OtherFocusReason)
+            event.accept()
+            return
+        text = event.text()
+        if text and not (event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier)):
+            if event.key() not in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete) and not self._numeric_candidate_ok(text):
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+    def insertFromMimeData(self, source):
+        if source.hasText() and self._numeric_candidate_ok(source.text()):
+            super().insertFromMimeData(source)
+
+    def inputMethodEvent(self, event):
+        # Numeric fields do not need composition; allow valid committed digits
+        # through the same selection-aware check, without inserting preedit.
+        text = event.commitString()
+        if text and self._numeric_candidate_ok(text):
+            cursor = self.textCursor()
+            cursor.insertText(text)
+            self.setTextCursor(cursor)
+        event.accept()
+
+
+def compact_part_marks_editor_size(editor):
+    """Fixed document-space cell; independent of font and typed value."""
+    # RubricCanvas has its own .scale; PageCanvas uses the app's zoom.
+    # Both must work with the same numeric-entry sizing logic.
+    zoom = max(0.01, getattr(editor.canvas, 'scale', editor.canvas.app.zoom))
+    # Four digits and a decimal at 18 px, plus room for the editor chrome.
+    return (max(50, round(58 * zoom)), max(26, round(23 * zoom)))
+
+
+class PartMarksEdit(NumericPartMarksInput, GrowingTextEdit):
     """Compact numeric input; the ordinary Text editor is unchanged."""
 
     def _text_changed(self):
@@ -659,12 +726,7 @@ class PartMarksEdit(GrowingTextEdit):
         self.resize_to_content()
 
     def resize_to_content(self):
-        """Use the proven Text editor's zoom-aware box layout, in a compact size.
-
-        The live dashed edit box is deliberately taller than one line. This
-        avoids cropping glyph ascenders during Qt font/layout updates at zoom.
-        The saved PDF mark is not resized.
-        """
+        """Fixed single-line numeric editor, scaled only by document zoom."""
         if self._resizing_box:
             return
         self._resizing_box = True
@@ -672,24 +734,12 @@ class PartMarksEdit(GrowingTextEdit):
             zoom = max(0.01, getattr(self.canvas, 'scale', self.canvas.app.zoom))
             anchor_x = round(self.mark.points[0][0] * zoom)
             anchor_y = round(self.mark.points[0][1] * zoom)
-            # Match Document 1's approved compact Part Marks editor geometry.
-            # Use text metrics and the QTextDocument margin for the live editor
-            # only; the saved PDF mark and user-selected font size do not change.
-            fm = QFontMetricsF(self.font())
-            lines = self.toPlainText().split('\n')
-            wanted_width = max(70, max((fm.horizontalAdvance(x) for x in lines), default=0) + 24)
-            line_height = max(fm.height(), fm.lineSpacing())
-            document_margin = self.document().documentMargin()
-            needed_height = (len(lines) * line_height + 2 * document_margin
-                             + 18 + max(8, round(0.7 * fm.height())))
-            available_width = max(28, self.canvas.width() - anchor_x - 8)
-            width = max(28, min(round(wanted_width), available_width))
-            height = max(18, math.ceil(max(round(44 * zoom), needed_height) / 2))
-            top = max(0, min(anchor_y, self.canvas.height() - height - 3))
-            height = min(height, max(17, self.canvas.height() - top - 2))
+            width, height = compact_part_marks_editor_size(self)
+            left = max(0, min(anchor_x, self.canvas.width() - width))
+            top = max(0, min(anchor_y, self.canvas.height() - height))
             self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
             self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            self.setGeometry(int(anchor_x), int(top), int(width), int(height))
+            self.setGeometry(left, top, width, height)
             self._auto_width = width / zoom
         finally:
             self._resizing_box = False
@@ -1005,6 +1055,12 @@ class NativePdfTextSelection:
             self._copy_selected_text()
         event.accept()
 
+def pdf_tool_cursor(tool):
+    return (Qt.CursorShape.ArrowCursor if tool == 'Move' else
+            Qt.CursorShape.IBeamCursor if tool == 'Select Text' else
+            Qt.CursorShape.CrossCursor)
+
+
 class PageCanvas(NativePdfTextSelection, QWidget):
     changed=Signal()
     def __init__(self, app, page_index=0):
@@ -1020,7 +1076,8 @@ class PageCanvas(NativePdfTextSelection, QWidget):
         self.setAcceptDrops(True)
         self.setMouseTracking(True)
         self.setAttribute(Qt.WidgetAttribute.WA_AcceptTouchEvents,True)
-        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.setCursor(pdf_tool_cursor(self.app.tool))
         self.setMinimumSize(300,400)
     def set_page(self, pix):
         self.finish_editor()
@@ -1048,9 +1105,22 @@ class PageCanvas(NativePdfTextSelection, QWidget):
             p.drawEllipse(self.eraser_hover,r,r)
             p.restore()
         p.end()
+    @staticmethod
+    def draw_area_preview(p, stroke, z):
+        if len(stroke.points)<2: return
+        a,b=stroke.points[0],stroke.points[-1]
+        p.save()
+        pen=QPen(QColor('#2563eb'),1.5,Qt.PenStyle.DashLine)
+        p.setPen(pen);p.setBrush(QBrush(QColor(37,99,235,25)))
+        p.drawRect(QRectF(QPointF(a[0]*z,a[1]*z),QPointF(b[0]*z,b[1]*z)).normalized())
+        p.restore()
+
     def draw_stroke(self,p,stroke,render_zoom=None):
         if not stroke.points:return
         z=self.app.zoom if render_zoom is None else render_zoom
+        if stroke.tool=='Area Preview':
+            if render_zoom is None: PageCanvas.draw_area_preview(p,stroke,z)
+            return
         if stroke.tool == 'Signature':
             p.save()
             try:
@@ -1075,7 +1145,7 @@ class PageCanvas(NativePdfTextSelection, QWidget):
                 pass
             p.restore()
             return
-        if stroke.tool in ('Tick','Cross','Text','Marks','Total Marks','Emoji','Exclamation','Question','Star'):
+        if stroke.tool in ('Tick','Cross','Text','Marks','Section Sum','Sigma Area','Total Marks','Emoji','Exclamation','Question','Star'):
             self.draw_symbol(p,stroke,z)
             return
         color=QColor(stroke.color)
@@ -1149,6 +1219,21 @@ class PageCanvas(NativePdfTextSelection, QWidget):
             p.setFont(font);p.setPen(col)
             fm=QFontMetricsF(font)
             text=stroke.text
+            if stroke.tool == 'Sigma Area':
+                # Older annotations may still contain the "Area:" prefix.
+                # Show only the number, within a permanent printed frame.
+                display = text.removeprefix('Area: ').strip()
+                padding_x = 6.0 * z
+                padding_y = 3.5 * z
+                frame_width = max(20.0 * z, fm.horizontalAdvance(display) + 2 * padding_x)
+                frame_height = fm.height() + 2 * padding_y
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(col, max(0.75, z)))
+                p.drawRect(QRectF(x, y, frame_width, frame_height))
+                p.setPen(col)
+                p.drawText(QPointF(x + padding_x, y + padding_y + fm.ascent()), display)
+                p.restore()
+                return
             if (stroke.tool == 'Text' and stroke.text_direction == 'rtl'
                     and getattr(stroke, 'text_width', 0.0)):
                 # The former single QPainter.drawText(rect, TextWordWrap) call
@@ -1218,7 +1303,7 @@ class PageCanvas(NativePdfTextSelection, QWidget):
             lines=text.split('\n')
             widest=max((fm.horizontalAdvance(line) for line in lines),default=0)
             h=fm.height()*len(lines)
-            if stroke.tool in ('Text','Marks','Total Marks'):
+            if stroke.tool in ('Text','Marks','Section Sum','Sigma Area','Total Marks'):
                 p.setPen(col)
             if stroke.tool == 'Text' and stroke.text_direction == 'rtl':
                 # Align each rendered line to the right edge of the text block,
@@ -1242,7 +1327,7 @@ class PageCanvas(NativePdfTextSelection, QWidget):
             if mark.tool=='Marks':
                 try:
                     number=Decimal(content.strip())
-                    if not number.is_finite() or number < 0 or number > Decimal('10000'):
+                    if not number.is_finite() or number < 0 or number > Decimal('10000') or len(content.strip().replace('.', '')) > 4:
                         raise ValueError()
                     content=format(number.normalize(),'f')
                 except (InvalidOperation,ValueError):
@@ -1293,7 +1378,7 @@ class PageCanvas(NativePdfTextSelection, QWidget):
                         return mark
                 continue
             x,y=mark.points[0]
-            if mark.tool in ('Text','Marks','Total Marks'):
+            if mark.tool in ('Text','Marks','Section Sum','Sigma Area','Total Marks'):
                 font=annotation_font(mark.text, mark.tool, mark.font_family)
                 font.setPixelSize(max(1,round(mark.size)))
                 fm=QFontMetricsF(font)
@@ -1318,6 +1403,8 @@ class PageCanvas(NativePdfTextSelection, QWidget):
         if self.app.doc and self.editor is None:
             point=(event.pos().x()/self.app.zoom,event.pos().y()/self.app.zoom)
             mark=self.find_movable(point)
+            if self.app.tool == 'Move' and self.app.mark_context_menu(self, event, point, mark, False):
+                return
             if mark is not None and mark.tool=='Text':
                 self.app.page_index=self.page_index
                 self.app.canvas=self
@@ -1359,6 +1446,9 @@ class PageCanvas(NativePdfTextSelection, QWidget):
         return (x,y)
     def mousePressEvent(self,e):
         if e.button()!=Qt.MouseButton.LeftButton or not self.app.doc:return
+        self.app._activate_pdf_side('student')
+        if self.editor is None:
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
         if self.app.tool == 'Select Text':
             self.app._active_pdf_side='student'
             self._selection_begin(self.xy(e))
@@ -1378,12 +1468,14 @@ class PageCanvas(NativePdfTextSelection, QWidget):
         self.app.canvas=self
         self.app.refresh_page_navigation()
         pt=self.xy(e)
+        if self.app.place_linked_mark(self,pt,False):
+            e.accept(); return
         if self.app.tool=='Sign':
             self.app.place_signature(self.page_index,pt,rubric=False)
             return
         if self.app.tool=='Move':
             mark=self.find_movable(pt)
-            self.app._select_annotation(self, mark if mark is not None and mark.tool in ('Text','Marks','Total Marks') else None)
+            self.app._select_annotation(self, mark)
             self.selected_signature = mark if mark is not None and mark.tool == 'Signature' else None
             self.update()
             if mark:
@@ -1417,7 +1509,20 @@ class PageCanvas(NativePdfTextSelection, QWidget):
             mark=Stroke(self.app.tool,self.app.pen_color,float(size),1,[pt],'',font_family=self.app._preferred_annotation_font(self.app.tool))
             self.editor=(PartMarksEdit(self,mark) if mark.tool == 'Marks'
                          else GrowingTextEdit(self,mark));self.edit_mark=mark
+            if mark.tool == 'Marks':
+                self.editor.raise_()
+                self.editor.show()
+                self.editor.setFocus(Qt.FocusReason.OtherFocusReason)
             self.app._ui_refresh_settings()
+            return
+        if self.app.tool=='Sigma Area':
+            self.active=Stroke('Area Preview','#2563eb',1,1,[self.xy(e)])
+            self.update();return
+        if self.app.tool=='Section Sum':
+            mark=Stroke('Section Sum',self.app.pen_color,float(self.app.annotation_sizes['Section Sum']),1.0,[pt],'[0]',font_family=self.app._preferred_annotation_font('Section Sum'))
+            self.app.record_action();self.app.strokes.setdefault(self.page_index,[]).append(mark)
+            self.app.set_dirty(True);self.changed.emit();self.update()
+            self.app.select_tool('Move')
             return
         if self.app.tool=='Total Marks':
             value=self.app.student_marks_text()
@@ -1471,7 +1576,7 @@ class PageCanvas(NativePdfTextSelection, QWidget):
             self.erase_at(self.xy(e));return
         if self.active is not None and e.buttons() & Qt.MouseButton.LeftButton:
             pt=self.xy(e)
-            if self.active.tool in ('Line','Arrow','Highlighter'):
+            if self.active.tool in ('Line','Arrow','Highlighter','Area Preview'):
                 self.active.points=[self.active.points[0],pt]
             elif math.dist(pt,self.active.points[-1])>0.5: self.active.points.append(pt)
             self.update()
@@ -1484,6 +1589,11 @@ class PageCanvas(NativePdfTextSelection, QWidget):
         self.resize_signature=None;self.resize_anchor=None
         if self.drag_mark is not None:
             self.drag_mark=None;self.drag_mark_start=None;self.changed.emit();self.update()
+        if self.active is not None and self.active.tool=='Area Preview':
+            start=self.active.points[0];end=self.xy(e);self.active=None
+            if self.app.tool=='Sigma Area':
+                self.app.place_area_sum(self,start,end,False)
+            self.update();return
         if self.active is not None:
             if self.active.tool in ('Line','Arrow') and (len(self.active.points) < 2 or math.dist(self.active.points[0], self.active.points[-1]) * max(self.app.zoom, 0.01) < 3):
                 self.active=None;self.update();return
@@ -1494,7 +1604,7 @@ class PageCanvas(NativePdfTextSelection, QWidget):
             self.changed.emit();self.update()
         if self.app.tool=='Move':
             if hasattr(self.app,'drag_origin'):delattr(self.app,'drag_origin')
-            self.setCursor(Qt.CursorShape.OpenHandCursor)
+            self.setCursor(Qt.CursorShape.ArrowCursor)
     def erase_at(self,pt):
         strokes=self.app.strokes.get(self.page_index,[])
         threshold=self.app.eraser_size/max(self.app.zoom,0.1)/2
@@ -1502,10 +1612,10 @@ class PageCanvas(NativePdfTextSelection, QWidget):
             if s.tool == 'Signature':
                 x,y=s.points[0]
                 return x-threshold <= pt[0] <= x+s.text_width+threshold and y-threshold <= pt[1] <= y+s.size+threshold
-            if s.tool in ('Tick','Cross','Text','Marks','Total Marks','Emoji','Exclamation','Question','Star'):
+            if s.tool in ('Tick','Cross','Text','Marks','Section Sum','Sigma Area','Total Marks','Emoji','Exclamation','Question','Star'):
                 x,y=s.points[0]
-                width=s.size * (max(1,len(s.text)*.55) if s.tool in ('Text','Marks') else 1.15)
-                height=s.size*(max(1,len(s.text.splitlines())) if s.tool in ('Text','Marks') else 1.2)
+                width=s.size * (max(1,len(s.text)*.55) if s.tool in ('Text','Marks','Section Sum','Sigma Area') else 1.15)
+                height=s.size*(max(1,len(s.text.splitlines())) if s.tool in ('Text','Marks','Section Sum','Sigma Area') else 1.2)
                 return x-threshold<=pt[0]<=x+width+threshold and y-threshold<=pt[1]<=y+height+threshold
             if any(math.dist(pt,q)<=threshold+s.size/2 for q in s.points):return True
             for a,b in zip(s.points,s.points[1:]):
@@ -1519,7 +1629,7 @@ class PageCanvas(NativePdfTextSelection, QWidget):
                 self.app.record_action();strokes.pop(i);self.app.set_dirty(True);self.update();break
 
 
-class RubricMarksEdit(QTextEdit):
+class RubricMarksEdit(NumericPartMarksInput, QTextEdit):
     """Inline dotted marks editor, mirroring the student assignment editor."""
     def __init__(self, canvas, mark):
         super().__init__(canvas)
@@ -1527,7 +1637,7 @@ class RubricMarksEdit(QTextEdit):
         self.mark=mark
         self.setAcceptRichText(False)
         self.setFrameShape(QFrame.Shape.NoFrame)
-        self.setStyleSheet('QTextEdit {background:rgba(255,255,245,235); border:2px dashed #2982d4; border-radius:4px; padding:3px;}')
+        self.setStyleSheet('QTextEdit {background:rgba(255,255,245,235); border:1px dashed #2982d4; border-radius:2px; padding:1px;}')
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setLineWrapMode(QTextEdit.LineWrapMode.NoWrap)
@@ -1535,6 +1645,7 @@ class RubricMarksEdit(QTextEdit):
         font.setPixelSize(max(1,round(float(mark.get('size',canvas.app.text_size))*canvas.scale)))
         self.setFont(font)
         self.document().setDefaultFont(font)
+        self.document().setDocumentMargin(1.0)
         self._fixed_format=QTextCharFormat()
         self._fixed_format.setFont(font)
         self._fixed_format.setForeground(QColor(mark.get('color', canvas.app.pen_color)))
@@ -1577,24 +1688,17 @@ class RubricMarksEdit(QTextEdit):
         self.viewport().update()
 
     def resize_to_content(self):
-        # Document 1 uses QTextEdit, unlike Document 2's PartMarksEdit.
-        # Leave extra vertical room for the QTextDocument's own margin,
-        # text-layout leading, stylesheet padding and dashed border.
-        fm=QFontMetricsF(self.font())
-        lines=self.toPlainText().split('\n')
-        w=max(70,max((fm.horizontalAdvance(x) for x in lines),default=0)+24)
-        line_height=max(fm.height(),fm.lineSpacing())
-        document_margin=self.document().documentMargin()
-        needed_height=(len(lines)*line_height + 2*document_margin
-                       + 18 + max(8,round(0.7*fm.height())))
-        # Match the proven Text editor's generous zoom-scaled live box:
-        # this changes editing geometry only, not the final PDF annotation.
-        h=max(18, math.ceil(max(round(44*self.canvas.scale), needed_height) / 2))
-        self.resize(int(w),int(math.ceil(h)))
-        # The QTextEdit viewport and underlying QTextDocument both need a
-        # layout pass before the digit can be shown without clipping.
+        width, height = compact_part_marks_editor_size(self)
+        # The shared sizing helper uses exactly the same dimensions
+        # for numeric entry boxes in both split-view PDF panes.
+        anchor_x = round(self.mark['x'] * self.canvas.scale)
+        anchor_y = round(self.mark['y'] * self.canvas.scale)
+        left = max(0, min(anchor_x, self.canvas.width() - width))
+        top = max(0, min(anchor_y, self.canvas.height() - height))
+        self.setGeometry(left, top, width, height)
         self.document().adjustSize()
         self.viewport().update()
+
     def keyPressEvent(self,event):
         self.setCurrentCharFormat(self._fixed_format)
         super().keyPressEvent(event)
@@ -1607,6 +1711,8 @@ class RubricMarksEdit(QTextEdit):
 
     def insertFromMimeData(self,source):
         if source.hasText():
+            if not self._numeric_candidate_ok(source.text()):
+                return
             cursor=self.textCursor()
             cursor.insertText(source.text(),self._fixed_format)
             self.setTextCursor(cursor)
@@ -1625,6 +1731,9 @@ class RubricMarksEdit(QTextEdit):
                 self.setFocus(Qt.FocusReason.MouseFocusReason)
 
     def focusOutEvent(self,event):
+        if getattr(self, '_opening_numeric_box', False):
+            super().focusOutEvent(event)
+            return
         super().focusOutEvent(event)
         if self.canvas.app._live_format_focus(event):
             return
@@ -1656,6 +1765,8 @@ class RubricCanvas(NativePdfTextSelection, QLabel):
         self.setStyleSheet('background:transparent;color:#596b81;')
         self.setMouseTracking(True)
         self.setAcceptDrops(True)  # Enable emoji drops on Document 1.
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.setCursor(pdf_tool_cursor(self.app.tool))
         self.setMinimumSize(300, 400)
 
     def dragEnterEvent(self, event):
@@ -1716,7 +1827,10 @@ class RubricCanvas(NativePdfTextSelection, QLabel):
                     painter.drawRect(QRectF((x+mark.text_width)*self.scale-5,(y+mark.size)*self.scale-5,10,10))
             painter.restore()
         if self.active is not None:
-            PageCanvas.draw_stroke(self.app.canvas, painter, self.active, self.scale)
+            if self.active.tool=='Area Preview':
+                PageCanvas.draw_area_preview(painter,self.active,self.scale)
+            else:
+                PageCanvas.draw_stroke(self.app.canvas, painter, self.active, self.scale)
         self.app._paint_annotation_outline(self,painter,self.scale)
         self._paint_text_selection(painter,self.scale)
         if self.app.tool == 'Eraser' and self.eraser_hover is not None:
@@ -1729,9 +1843,14 @@ class RubricCanvas(NativePdfTextSelection, QLabel):
         painter.end()
 
     def setPixmap(self,pix):
-        self.finish_editor()
+        # Bitmap refreshes must not cancel an annotation being typed.
+        # Opening/replacing documents finishes editors separately.
+        editing = self.editor is not None
         super().setPixmap(pix)
-        self._selection_init()
+        if editing:
+            self.editor.raise_()
+        else:
+            self._selection_init()
 
     def xy(self,e):
         x=min(max(e.position().x()/self.scale,0),self.width()/self.scale)
@@ -1766,7 +1885,7 @@ class RubricCanvas(NativePdfTextSelection, QLabel):
         else:
             try:
                 number=Decimal(value.strip())
-                if not number.is_finite() or not (0 <= number <= 10000):
+                if not number.is_finite() or not (0 <= number <= 10000) or len(value.strip().replace('.', '')) > 4:
                     raise ValueError()
             except (InvalidOperation,ValueError):
                 show_invalid_mark_warning(self, 'Enter a valid non-negative mark, such as 2 or 2.5. The invalid mark was not counted.')
@@ -1784,6 +1903,7 @@ class RubricCanvas(NativePdfTextSelection, QLabel):
         self.app._ui_refresh_settings()
         # Remain in Text mode for the next comment.
     def start_editor(self,mark):
+        if mark.get('linked_source'): return
         self.finish_editor()
         self.edit_mark=mark
         if mark.get('type') == 'text':
@@ -1796,7 +1916,15 @@ class RubricCanvas(NativePdfTextSelection, QLabel):
             self.editor = GrowingTextEdit(self, stroke)
             self.update()
         else:
+            # The right-hand pane uses its own QTextEdit for numeric marks.
+            # Explicitly raise and focus it after creating the widget.
             self.editor=RubricMarksEdit(self,mark)
+            self.editor._opening_numeric_box = True
+            self.editor.raise_()
+            self.editor.show()
+            self.editor.setFocus(Qt.FocusReason.OtherFocusReason)
+            QTimer.singleShot(0, lambda editor=self.editor:
+                setattr(editor, '_opening_numeric_box', False))
         self.app._ui_refresh_settings()
 
     def hit_mark(self,x,y):
@@ -1827,9 +1955,9 @@ class RubricCanvas(NativePdfTextSelection, QLabel):
                 if sx-6<=ux<=sx+stroke.text_width+6 and sy-6<=uy<=sy+stroke.size+6:
                     return stroke
                 continue
-            if stroke.tool in ('Tick','Cross','Text','Marks','Total Marks','Emoji','Exclamation','Question','Star'):
+            if stroke.tool in ('Tick','Cross','Text','Marks','Section Sum','Sigma Area','Total Marks','Emoji','Exclamation','Question','Star'):
                 sx,sy=pts[0]
-                if stroke.tool in ('Text','Marks','Total Marks'):
+                if stroke.tool in ('Text','Marks','Section Sum','Sigma Area','Total Marks'):
                     font=annotation_font(stroke.text, stroke.tool, stroke.font_family if stroke.tool != "Emoji" else None)
                     font.setPixelSize(max(9,round(stroke.size)))
                     fm=QFontMetricsF(font)
@@ -1862,6 +1990,10 @@ class RubricCanvas(NativePdfTextSelection, QLabel):
     def mousePressEvent(self,e):
         if not self.app.rubric_doc or e.button()!=Qt.MouseButton.LeftButton:
             return
+        self.app._activate_pdf_side('rubric')
+        # Do not steal focus before deciding whether the click should open a
+        # Part Marks editor. Focus transitions can suppress the placement click
+        # on the right-hand PDF in Split View.
         if self.app.tool == 'Select Text':
             self.app._active_pdf_side='rubric'
             self._selection_begin(self.xy(e))
@@ -1871,6 +2003,8 @@ class RubricCanvas(NativePdfTextSelection, QLabel):
             self._suppress_marks_click = False
             e.accept()
             return
+        if self.editor is None and self.app.tool not in ('Marks', 'Text'):
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
         self.app.rubric_page=self.page_index
         self.app.ref_image=self
         self.app.refresh_page_navigation()
@@ -1884,12 +2018,24 @@ class RubricCanvas(NativePdfTextSelection, QLabel):
             self.eraser_hover=e.position()
             self.update()
         x,y=self.xy(e)
+        if self.app.place_linked_mark(self,(x,y),True):
+            e.accept(); return
         mark=self.hit_mark(x,y)
         stroke=self.hit_stroke(x,y)
         if self.app.tool=='Sign':
             self.app.place_signature(self.page_index,(x,y),rubric=True)
             return
-        if self.app.tool=='Total Marks':
+        if self.app.tool=='Sigma Area':
+            self.active=Stroke('Area Preview','#2563eb',1,1,[self.xy(e)])
+            self.update();return
+        if self.app.tool=='Section Sum':
+            self.app.record_rubric_action()
+            self.app.rubric_marks.setdefault(self.page_index,[]).append(dict(x=x,y=y,text='[0]',type='section',size=self.app.annotation_sizes['Section Sum'],color=self.app.pen_color,font_family=self.app._preferred_annotation_font('Section Sum')))
+            self.app.rubric_dirty=True
+            self.app.update_marks_total()
+            self.update()
+            self.app.select_tool('Move')
+        elif self.app.tool=='Total Marks':
             self.app.record_rubric_action()
             self.app.rubric_marks.setdefault(self.page_index,[]).append(dict(x=x,y=y,text='Total: '+self.app.rubric_marks_text(),type='total',size=self.app.annotation_sizes['Total Marks'],color=self.app.pen_color,font_family=self.app._preferred_annotation_font('Total Marks')))
             self.app.rubric_dirty=True
@@ -1927,10 +2073,11 @@ class RubricCanvas(NativePdfTextSelection, QLabel):
             self.active=Stroke(self.app.tool,c,width,opacity,[self.xy(e)])
             self.update()
         elif self.app.tool=='Move':
-            self.app._select_annotation(self, mark if stroke is None else None)
+            self.app._select_annotation(self, stroke if stroke is not None else mark)
             self.selected_signature = stroke if stroke is not None and stroke.tool == 'Signature' else None
             self.update()
             if stroke is not None:
+                self.setCursor(Qt.CursorShape.ArrowCursor)
                 self.app.record_rubric_action()
                 if stroke.tool=='Signature' and math.dist((x,y),(stroke.points[0][0]+stroke.text_width,stroke.points[0][1]+stroke.size))<=14/max(self.scale,.1):
                     self.resize_signature=stroke;self.resize_anchor=stroke.points[0]
@@ -1938,6 +2085,7 @@ class RubricCanvas(NativePdfTextSelection, QLabel):
                 self.drag_stroke=stroke
                 self.press_pos=(x,y)
             elif mark is not None:
+                self.setCursor(Qt.CursorShape.ArrowCursor)
                 self.drag_mark=mark
                 self.press_pos=(x,y)
             else:
@@ -1974,6 +2122,7 @@ class RubricCanvas(NativePdfTextSelection, QLabel):
             self.drag_mark['y']+=y-self.press_pos[1]
             self.press_pos=(x,y)
             self.app.rubric_dirty=True
+            self.app.update_section_sums()
             self.update()
             return
         if self.resize_signature is not None and e.buttons() & Qt.MouseButton.LeftButton:
@@ -1994,7 +2143,7 @@ class RubricCanvas(NativePdfTextSelection, QLabel):
             return
         if self.active is not None and e.buttons() & Qt.MouseButton.LeftButton:
             pt=self.xy(e)
-            if self.active.tool in ('Line','Arrow','Highlighter'):
+            if self.active.tool in ('Line','Arrow','Highlighter','Area Preview'):
                 self.active.points=[self.active.points[0],pt]
             elif math.dist(pt,self.active.points[-1])>0.5:
                 self.active.points.append(pt)
@@ -2009,11 +2158,16 @@ class RubricCanvas(NativePdfTextSelection, QLabel):
         self._pan_origin=None
         self._pan_scroll_origin=None
         if self.app.tool == 'Move':
-            self.setCursor(Qt.CursorShape.OpenHandCursor)
+            self.setCursor(Qt.CursorShape.ArrowCursor)
         self.drag_mark=None
         self.drag_stroke=None
         self.resize_signature=None;self.resize_anchor=None
         self.press_pos=None
+        if self.active is not None and self.active.tool=='Area Preview':
+            start=self.active.points[0];end=self.xy(e);self.active=None
+            if self.app.tool=='Sigma Area':
+                self.app.place_area_sum(self,start,end,True)
+            self.update();return
         if self.active is not None:
             if self.active.tool in ('Line','Arrow') and (len(self.active.points) < 2 or math.dist(self.active.points[0], self.active.points[-1]) * max(self.scale, 0.01) < 3):
                 self.active=None
@@ -2032,6 +2186,8 @@ class RubricCanvas(NativePdfTextSelection, QLabel):
         if self.app.rubric_doc and self.editor is None:
             x,y=event.pos().x()/self.scale,event.pos().y()/self.scale
             mark=self.hit_mark(x,y)
+            if self.app.tool == 'Move' and self.app.mark_context_menu(self, event, (x,y), mark, True):
+                return
             if mark and mark.get('type')=='text':
                 self.start_editor(mark)
                 from PySide6.QtGui import QContextMenuEvent
@@ -2046,7 +2202,7 @@ class RubricCanvas(NativePdfTextSelection, QLabel):
         if not self.app.rubric_doc:
             return
         mark=self.hit_mark(e.position().x()/self.scale,e.position().y()/self.scale)
-        if mark and mark.get('type','part') in ('part','text'):
+        if mark and not mark.get('linked_source') and mark.get('type','part') in ('part','text'):
             self.start_editor(mark)
 
     def erase_at(self, pt):
@@ -2058,10 +2214,10 @@ class RubricCanvas(NativePdfTextSelection, QLabel):
             if stroke.tool=='Signature':
                 x,y=stroke.points[0]
                 return x-threshold<=pt[0]<=x+stroke.text_width+threshold and y-threshold<=pt[1]<=y+stroke.size+threshold
-            if stroke.tool in ('Tick','Cross','Text','Marks','Total Marks','Emoji','Exclamation','Question','Star'):
+            if stroke.tool in ('Tick','Cross','Text','Marks','Section Sum','Sigma Area','Total Marks','Emoji','Exclamation','Question','Star'):
                 x,y=stroke.points[0]
-                width=stroke.size * (max(1,len(stroke.text)*.55) if stroke.tool in ('Text','Marks','Total Marks') else 1.15)
-                height=stroke.size*(max(1,len(stroke.text.splitlines())) if stroke.tool in ('Text','Marks','Total Marks') else 1.2)
+                width=stroke.size * (max(1,len(stroke.text)*.55) if stroke.tool in ('Text','Marks','Section Sum','Sigma Area','Total Marks') else 1.15)
+                height=stroke.size*(max(1,len(stroke.text.splitlines())) if stroke.tool in ('Text','Marks','Section Sum','Sigma Area','Total Marks') else 1.2)
                 return x-threshold<=pt[0]<=x+width+threshold and y-threshold<=pt[1]<=y+height+threshold
             if any(math.dist(pt,q)<=threshold+stroke.size/2 for q in stroke.points):
                 return True
@@ -2148,14 +2304,17 @@ td { padding:7px; border-bottom:1px solid #dae4ee; vertical-align:top; }
 <tr><td>Line / Arrow</td><td>Click and drag to create a line or arrow.</td></tr>
 <tr><td>Text</td><td>Click to create an editable, resizable text comment.</td></tr>
 <tr><td>123 (Marks)</td><td>Enter part marks beside answers or rubric criteria.</td></tr>
-<tr><td>Σ (Sum)</td><td>Place the calculated total for the active PDF.</td></tr>
+<tr><td>ΣA (Area Sum)</td><td>Drag around Part Marks on one page to calculate an area subtotal displayed in a rectangular box. Shortcut: Ctrl+M.</td></tr>
+<tr><td>ΣS (Section Sum)</td><td>Calculate a subtotal for consecutive Part Marks, displayed as [number], suitable for question or section marks. Shortcut: M.</td></tr>
+<tr><td>Σ (Total Marks)</td><td>Place the independent grand total of all individual Part Marks anywhere in the active PDF.</td></tr>
 <tr><td>Exclamation / Question / Star</td><td>Place the three special marking symbols directly on a PDF. Their toolbox symbols remain red, blue and gold; available colour and size controls change the mark placed on the PDF.</td></tr>
 <tr><td>Emoji</td><td>Open the 18-emoji picker (three rows) and place an emoji on the active PDF.</td></tr>
 </table>
 <h2>5. Individual colours, sizes and tool settings</h2>
 <p>Each applicable marking tool <b>remembers its own chosen colour</b>. Its toolbox icon shows the tool identity; the Exclamation, Question and Star toolbox icons keep their approved fixed colours. Changing one tool's colour does not automatically change other tools or previously placed marks. <b>Emoji and Signature</b> keep their fixed icon colours. For Select and Eraser, any icon colour choice changes the icon only, not what the tool does.</p>
-<p>Double-click the tool to adjust its available colour and size controls. Slider labels display actual values (px, or % for opacity). Pen widths are 0.5, 1, 1.5 or 2 px; Highlighter width is 8–14 px; Text, Part Marks and Total Marks support 5–36 px (default 9 px). Tick and Cross default to 14 px, and Emoji defaults to 14 px. Available controls vary by tool.</p>
-<p><b>Annotation formatting:</b> Select Text, Part Marks or Total Marks to use the colour controls, Size slider and system-font dropdown to the right of the sliders in the top settings strip. Selecting an existing annotation displays its current font and size; changing these controls updates that annotation. Each annotation retains its own formatting. Font preferences are remembered by keyboard language; sizes and colours are remembered separately for the three tools, including across application restarts. Selecting an existing annotation alone does not establish a new preference.</p>
+<p>Double-click the tool to adjust its available colour and size controls. Slider labels display actual values (px, or % for opacity). Pen widths are 0.5, 1, 1.5 or 2 px; Highlighter width is 8–14 px; Text, Section Sum, Area Sum and Total Marks support 5–36 px; Part Marks support 5–18 px (default 9 px). Tick, Cross, Exclamation, Question and Star also support 5–36 px; defaults remain 14 px for Tick and Cross and 17 px for Exclamation, Question and Star. Emoji defaults to 14 px. Use Move to select an existing symbol and adjust its size with the Size slider. The last explicitly chosen size is remembered separately for each symbol. Available controls vary by tool.</p>
+<p><b>Annotation formatting:</b> Select Text, Part Marks, Section Sum or Total Marks to use the colour controls, Size slider and system-font dropdown to the right of the sliders in the top settings strip. Selecting an existing annotation displays its current font and size; changing these controls updates that annotation. Each annotation retains its own formatting. Font preferences are remembered by keyboard language; sizes and colours are remembered separately for each tool, including across application restarts. Selecting an existing annotation alone does not establish a new preference.</p>
+<p><b>Delete selected annotations:</b> With the Select/Move arrow, click an annotation and press Delete to remove the entire selected object. Ctrl+Z restores it in the active PDF. The Eraser tool is unchanged. Delete continues to remove characters while editing text or numbers. Original PDF content is not affected.</p>
 <h2>6. Writing and resizing multilingual comments</h2>
 <ol>
 <li>Single-click <b>Text</b> to select it. Use the top settings strip to choose a font, size or colour.</li>
@@ -2163,14 +2322,27 @@ td { padding:7px; border-bottom:1px solid #dae4ee; vertical-align:top; }
 <li>Switch the Windows keyboard input language even while the box is open. The cursor and text direction follow the language, and its remembered font is restored.</li>
 <li>Before or during typing, change the font, size or colour using the top controls without closing the editor. Formatting applies to the entire comment.</li>
 <li>Drag the lower-right resize grip to adjust the box width and height. Text rewraps without stretching the letters. Enter starts a new line; long text can scroll inside the editor.</li>
-<li>Right-click the editor for Cut, Copy, Paste and Select All; click outside on the PDF to finish. Select Text and click again to add another comment.</li>
+<li>Right-click the editor for Cut, Copy, Paste and Select All; click outside on the PDF to finish. The Text tool stays active; click another location on the PDF to create the next comment.</li>
 </ol>
 <p class='note'>Check how Dhivehi and other comments appear in the saved PDF before sharing it.</p>
-<h2>7. Part Marks and Sum</h2>
-<ol><li>Select <b>123 (Marks)</b> and click the active PDF where a part mark is needed.</li>
-<li>Enter a non-negative number such as 2, 2.5 or 10; continue for the remaining answers.</li>
-<li>Select <b>Σ (Sum)</b> and click where the total should appear.</li></ol>
-<p>Totals are calculated separately for Document 1 and Document 2 and update when part marks change. Normal text comments do not contribute to the numerical total. Select an existing part mark or total to adjust its font, size or colour without changing its numerical value.</p>
+<h2>7. Part Marks, Section Sum, Area Sum and Total Marks</h2>
+<h3>Part Marks (123) — B</h3>
+<p>Press <b>B</b> or select Part Marks, then click beside an answer to open a numerical marks box. Enter a non-negative number such as 2, 2.5 or 12.75. Up to four digits and one optional decimal point are accepted; invalid characters are blocked. Press Enter or click outside to finish.</p>
+<h3>Area Sum (ΣA) — Ctrl+M</h3><p>Drag a rectangle around Part Marks on a single PDF page. The subtotal is placed near the bottom of the area and can be moved without changing the area. The rectangle is hidden after selection. Subtotals update when Part Marks change or move into or out of the region. Overlapping areas are allowed and never affect Total Marks. Use Area Sum for side-by-side pasted pages or independent columns on a single PDF page.</p>
+<h3>Section Sum (ΣS) — M</h3>
+<p>The subtotal is displayed in square brackets, for example <b>[8.5]</b>, with no “Section:” label. Use it for the total of an individual question or any consecutive group of marks.</p>
+<p>As you progress through marking, use Section Sum whenever you wish to calculate a subtotal for a question with multiple subparts, a group of questions, an assessment section or a chapter of a thesis. This works when the assessment components progress continuously down the PDF pages. For two original pages pasted side by side onto one PDF page, use Area Sum instead.</p>
+<p>Press <b>M</b> and click below the last Part Mark of the group. The subtotal updates automatically. No advance planning or configuration is required. For a paper with a few formal sections, you may find it convenient to place the Section Sum boxes at the ends of those sections before marking. Question-wise subtotals can be placed as you complete each question. You may also insert the boxes after marking.</p>
+<ul><li>Use any number of Section Sum boxes, or none at all. An empty group displays zero.</li>
+<li>The first subtotal includes Part Marks from the beginning of the PDF to the first boundary; subsequent subtotals include only Part Marks between consecutive Section Sum boxes.</li>
+<li>Page order and vertical position determine membership, not horizontal position or insertion order. Groups may span multiple pages. Zooming and scrolling do not alter membership.</li>
+<li>Add, edit, move or delete Part Marks or move or delete Section Sum boxes to recalculate the affected subtotals. Use consecutive groups, not nested or overlapping subtotals.</li></ul>
+<table><tr><th>Example</th><th>Individual Part Marks</th><th>Subtotal</th></tr><tr><td>Question 1</td><td>3 + 4 + 5 + 2</td><td>14</td></tr><tr><td>Question 2</td><td>5 + 3 + 4</td><td>12</td></tr><tr><td>Grand Total</td><td>All individual Part Marks</td><td>26</td></tr></table>
+<h3>Total Marks (Σ) — Ctrl+Alt+M</h3>
+<p>Place Total Marks anywhere, including the cover page or below the last question. It sums all individual Part Marks, including any after the last Section Sum. Section Sum and Area Sum values, Total Marks boxes and ordinary text never contribute to the sum. This prevents double counting. Each PDF in Split View calculates independently.</p>
+<h3>Rapid marking with V, B, N, M, !, ? and *</h3>
+<p>Press V for Tick, B for Part Marks, N for Cross, M for Section Sum, ! for Exclamation, ? for Question or * for Golden Star. The key selects the tool; the next click on the PDF places the annotation or opens the Part Marks box. While entering a valid Part Mark, pressing any of these marking shortcuts confirms the mark and selects the next tool. No additional confirmation click is needed. When Text is selected, these shortcuts are suspended; ordinary Text boxes retain normal letter and symbol entry. Click the intended PDF to activate it in Split View.</p>
+<p class='note'>Example: V → click → B → click → type 2.5 → N → click → M → click below the group. The annotation cursor stays consistent across pages. Select existing marks or subtotals to adjust their formatting.</p>
 <h2>8. Saving, closing, exporting and status</h2>
 <p>Save and Save As apply to the active PDF; use a different filename for each student's marked assignment. <b>Save</b> remembers its successful output destination for that document, whereas <b>Save As</b> asks for a name. Both PDF windows have separate save status indicators. The application remembers the last folders used for opening PDFs, Save As, Image PDF, Combine PDF and signature import across sessions; unavailable folders fall back to an available location. Closing either PDF or exiting the application checks for unsaved work.</p>
 <p><b>Image PDF</b> flattens only the active PDF. <b>Combine PDF</b> is available only when both PDFs are loaded and flattens both together (Document 1 pages first, followed by Document 2 pages). Image-only export is not encryption or a tamper-proof digital signature.</p>
@@ -2185,7 +2357,7 @@ td { padding:7px; border-bottom:1px solid #dae4ee; vertical-align:top; }
 </ol>
 <p class="note">The selected replacement opens in the document window whose filename was clicked. The other document remains unchanged. Clicking the displayed filename opens a file-selection dialog, not ordinary File Explorer.</p>
 <h2>10. Signature Manager</h2>
-<p>Choose <b>Sign</b> on the grey toolbar to open Signature Manager. Use Upload / Replace to save an image, View to inspect it, Add to PDF to place it, or Delete to remove the stored image. Select/Move can reposition a placed signature; its corner control can resize it. A saved signature can be reused, so protect your computer account. Shortcut: <b>Ctrl+Shift+S</b>.</p>
+<p>Choose <b>Sign</b> on the grey toolbar to open Signature Manager. Use Upload / Replace to save an image, View to inspect it, Add to PDF to place it, or Delete to remove the stored image. Select/Move can reposition a placed signature; its corner control can resize it. A saved signature can be reused, so protect your computer account.</p>
 <h2>11. Bottom page navigation and page thumbnails</h2>
 <p>In <b>Single View</b>, the <b>Pages</b> button can open or hide a scrollable panel of page thumbnails on the left. Select a thumbnail to jump to that page. The Pages button is grey and unavailable until the displayed PDF has loaded, and remains disabled in Split View.</p>
 <p><b>Each document has the same three-part bottom status bar:</b> the clickable filename is aligned left, page navigation is centred, and save status is aligned right. Navigation includes First, Previous, editable page number, Next and Last buttons. Type a page number and press Enter to jump directly to it. Invalid page numbers are not used. In Split View, use the controls under the document you want to navigate; the other PDF stays on its own page.</p>
@@ -2197,7 +2369,7 @@ td { padding:7px; border-bottom:1px solid #dae4ee; vertical-align:top; }
 <p>For consistent direction and alignment, use one writing language per text box. Reopen an exported PDF to verify its text appearance.</p>
 <h2>13. Common problems</h2>
 <p><b>Edits went to the other PDF:</b> Click the intended PDF to make its thin gold line at the top of the active PDF panel appear, then mark or use the shared toolbar.</p>
-<p><b>Can't find colour or size settings:</b> Double-click the relevant icon in the marking toolbox; a single-click only selects the tool. Use the top settings strip or the tool settings panel to choose colour and size. For Text, Part Marks and Total Marks, the system-font dropdown is beside the sliders. The controls shown depend on the selected tool.</p>
+<p><b>Can't find colour or size settings:</b> Double-click the relevant icon in the marking toolbox; a single-click only selects the tool. Use the top settings strip or the tool settings panel to choose colour and size. For Text, Part Marks, Section Sum and Total Marks, the system-font dropdown is beside the sliders. The controls shown depend on the selected tool.</p>
 <p><b>Settings cover part of a PDF:</b> The floating panel overlays the inactive document in Split View, or opens beside the ribbon in Single View. Close it with the red X or another double-click.</p>
 <p><b>Replace without losing marks:</b> Click the PDF filename and choose Save and Replace if unsaved annotations need to be kept. Cancel if unsure.</p>
 <p><b>Cannot save:</b> The destination might be open in another program or the folder may be protected. Close that program or use Save As with a different path.</p>
@@ -2205,13 +2377,26 @@ td { padding:7px; border-bottom:1px solid #dae4ee; vertical-align:top; }
 <p><b>Typing behaves unexpectedly:</b> Check the Windows keyboard language and keep the dotted editor active.</p>
 <p><b>Large PDFs:</b> The first page appears quickly; remaining pages load progressively.</p>
 <h2>14. Keyboard shortcuts — navigation and marking tools</h2>
-<p>PDF commands, navigation and marking-tool selection shortcuts are shown here. Use the thin gold line at the top of a PDF panel to identify the active document. Page-navigation keys do not interrupt typing in text or numeric fields. Colour shortcuts are listed where relevant.</p>
+<p>PDF commands, navigation and marking-tool selection shortcuts are shown here. Use the thin gold line at the top of a PDF panel to identify the active document. Page-navigation keys do not interrupt typing in text or numeric fields. V, B, N, M, !, ? and * select marking tools; in a Part Marks editor they confirm a valid mark before switching. When Text is selected, these shortcuts are suspended. In ordinary text editors they remain normal letters and symbols. On a US keyboard, type ! with Shift+1, ? with Shift+/, and * with Shift+8. Colour choices and Sign are available through their buttons, without dedicated shortcuts.</p>
 <h3>PDF commands</h3>
 <table><tr><th>Command</th><th>Shortcut</th></tr>
+<tr><td>Open</td><td>Ctrl+O</td></tr>
+<tr><td>Close</td><td>Ctrl+W</td></tr>
+<tr><td>Save</td><td>Ctrl+S</td></tr>
+<tr><td>Undo</td><td>Ctrl+Z</td></tr>
+<tr><td>Redo</td><td>Ctrl+Y</td></tr>
+<tr><td>Copy PDF text or selected mark (Move)</td><td>Ctrl+C</td></tr>
+<tr><td>Paste linked mark (Move), then click destination</td><td>Ctrl+V</td></tr>
+<tr><td>Cancel pending mark paste</td><td>Esc</td></tr>
+<tr><td>Single View</td><td>Ctrl+1</td></tr>
+<tr><td>Split View</td><td>Ctrl+Shift+V</td></tr>
+<tr><td>Rotate clockwise</td><td>Ctrl+R</td></tr>
+<tr><td>Rotate anticlockwise</td><td>Ctrl+Shift+R</td></tr>
+<tr><td>Help</td><td>F1</td></tr>
+<tr><td>About</td><td>Ctrl+Alt+A</td></tr>
 <tr><td>Image PDF</td><td>Ctrl+Shift+I</td></tr>
 <tr><td>Combine PDF</td><td>Ctrl+Shift+M</td></tr>
-<tr><td>Sign</td><td>Ctrl+Shift+S</td></tr>
-<tr><td>Save As</td><td>Ctrl+Alt+Shift+S</td></tr>
+<tr><td>Save As</td><td>Ctrl+Shift+S</td></tr>
 </table>
 <h3>Marking tools</h3>
 <table><tr><th>Tool</th><th>Shortcut</th></tr>
@@ -2219,26 +2404,27 @@ td { padding:7px; border-bottom:1px solid #dae4ee; vertical-align:top; }
 <tr><td>Pen</td><td>Alt+2</td></tr>
 <tr><td>Highlighter</td><td>Alt+3</td></tr>
 <tr><td>Eraser</td><td>Alt+4</td></tr>
-<tr><td>Tick</td><td>Alt+5</td></tr>
-<tr><td>Cross</td><td>Alt+6</td></tr>
+<tr><td>Tick</td><td>V</td></tr>
+<tr><td>Cross</td><td>N</td></tr>
 <tr><td>Line</td><td>Alt+7</td></tr>
 <tr><td>Arrow</td><td>Alt+8</td></tr>
 <tr><td>Text</td><td>Alt+9</td></tr>
-<tr><td>Part Marks</td><td>Alt+0</td></tr>
+<tr><td>Part Marks</td><td>B</td></tr>
+<tr><td>Section Sum</td><td>M</td></tr>
+<tr><td>Area Sum (ΣA)</td><td>Ctrl+M</td></tr>
+<tr><td>Select Text</td><td>Ctrl+Alt+T</td></tr>
 <tr><td>Total Marks</td><td>Ctrl+Alt+M</td></tr>
-<tr><td>Exclamation (❗)</td><td>Ctrl+Shift+1</td></tr>
-<tr><td>Question (❓)</td><td>Ctrl+Shift+2</td></tr>
-<tr><td>Star (⭐)</td><td>Ctrl+Shift+3</td></tr>
+<tr><td>Exclamation (❗)</td><td>!</td></tr>
+<tr><td>Question (❓)</td><td>?</td></tr>
+<tr><td>Star (⭐)</td><td>*</td></tr>
 <tr><td>Emoji picker</td><td>Ctrl+Alt+E</td></tr>
-<tr><td>Black / Blue / Red pen colours</td><td>Ctrl+Alt+Shift+1 / 2 / 3</td></tr>
-<tr><td>Green pen colour</td><td>Ctrl+Shift+4</td></tr>
 </table>
 <h3>PDF navigation</h3>
 <table><tr><th>Action</th><th>Shortcut</th></tr>
 <tr><td>Previous page</td><td>Page Up</td></tr>
 <tr><td>Next page</td><td>Page Down</td></tr>
-<tr><td>First page</td><td>Ctrl+Page Up</td></tr>
-<tr><td>Last page</td><td>Ctrl+Page Down</td></tr>
+<tr><td>First page</td><td>Ctrl+Home</td></tr>
+<tr><td>Last page</td><td>Ctrl+End</td></tr>
 <tr><td>Scroll up / down</td><td>Up Arrow / Down Arrow</td></tr>
 </table>
 <h2>15. Useful reminders</h2>
@@ -2246,7 +2432,7 @@ td { padding:7px; border-bottom:1px solid #dae4ee; vertical-align:top; }
 <li>Save regularly, ideally to distinct output files rather than overwriting originals.</li>
 <li>Reopen an exported PDF to verify the saved result before distributing it.</li>
 <li>PDF Assignment Marker is intended for grading and annotation; it does not provide tamper-proof certification.</li></ul>
-<p class='note'>PDF Assignment Marker — User Guide, version 11.1.2</p>
+<p class='note'>PDF Assignment Marker — User Guide, version 11.1.3</p>
 </body></html>
 """
 
@@ -2478,18 +2664,18 @@ class App(QMainWindow):
                           for n,default in {'Pen':INKS[2],'Highlighter':HIGHLIGHTS[0],
                           'Tick':'#0a9863','Cross':'#ed2024','Line':'#075ef7',
                           'Arrow':'#075ef7','Text':'#ed2024','Marks':'#ed2024',
-                          'Total Marks':'#ed2024','Exclamation':'#ed2024',
+                          'Section Sum':'#ed2024','Sigma Area':'#ed2024','Total Marks':'#ed2024','Exclamation':'#ed2024',
                           'Question':'#075ef7','Star':'#f5b400',
                           'Move':'#075ef7','Eraser':'#075ef7'}.items()}
         self._floating_tool_dialog=None
         self._floating_tool_name=None
         self._active_pdf_side='rubric'
-        self.pen_size=1.0;self.highlighter_size=8.0;self.highlight_opacity=.40;self.eraser_size=14
-        self.annotation_families = {t:'Segoe UI' for t in ('Text','Marks','Total Marks')}
+        self.pen_size=1.0;self.highlighter_size=8.0;self.highlight_opacity=.40;self.eraser_size=self._load_annotation_size("Eraser",14)
+        self.annotation_families = {t:'Segoe UI' for t in ('Text','Marks','Section Sum','Sigma Area','Total Marks')}
         self.annotation_selection = None
         self.annotation_sizes = {t:self._load_annotation_size(t) for t in self.annotation_families}
-        self.stamp_size=14;self.cross_size=14;self.emoji_size=14;self.text_size=self.annotation_sizes['Marks'];self.text_font_size=self.annotation_sizes['Text'];self.emoji_choice='🙂'
-        self.symbol_sizes={'Exclamation':17,'Question':17,'Star':17}
+        self.stamp_size=self._load_annotation_size("Tick",14);self.cross_size=self._load_annotation_size("Cross",14);self.emoji_size=14;self.text_size=self.annotation_sizes['Marks'];self.text_font_size=self.annotation_sizes['Text'];self.emoji_choice='🙂'
+        self.symbol_sizes={n:self._load_annotation_size(n,17) for n in ('Exclamation','Question','Star')}
         self.symbol_opacities={'Exclamation':100,'Question':100,'Star':100}
         # Each coloured drawing tool retains its own opacity; existing defaults stay unchanged.
         self.tool_opacities={'Pen':100, 'Line':100, 'Arrow':100, 'Tick':100, 'Cross':100}
@@ -2520,6 +2706,13 @@ class App(QMainWindow):
         self._copy_pdf_selection_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
         self._copy_pdf_selection_shortcut.setEnabled(False)
         self._copy_pdf_selection_shortcut.activated.connect(self.copy_native_pdf_selection)
+        self._copy_pdf_selection_shortcut.setEnabled(self.tool in ('Move','Select Text'))
+        self._mark_clipboard = None
+        self._mark_paste_pending = False
+        self._paste_mark_shortcut=QShortcut(QKeySequence('Ctrl+V'),self)
+        self._paste_mark_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+        self._paste_mark_shortcut.setEnabled(self.tool=='Move')
+        self._paste_mark_shortcut.activated.connect(self.arm_linked_mark_paste)
         QTimer.singleShot(0, self._activate_floating_mark_toolbar)
         # Startup only: put the default floating bar beside (not over) the
         # PDF scrollbar once the initial Qt window geometry is available.
@@ -2795,7 +2988,6 @@ class App(QMainWindow):
             ('Ctrl+W', self.close_active_pdf),
             ('Ctrl+1', self.show_single_view),
             ('Ctrl+Shift+M', self.save_combined_flat_pdf),
-            ('Ctrl+Shift+S', self.show_signature_manager),
             ('Ctrl+Shift+I', self.export_active_image_pdf),
             ('Ctrl+R', self.rotate_active_cw),
             ('Ctrl+Shift+R', self.rotate_active_ccw),
@@ -2811,7 +3003,7 @@ class App(QMainWindow):
             original = button.toolTip()
             hint = f'{name} ({keys})'
             button.setProperty('shortcutHint', hint)
-            # Colour swatches show no hover text; keyboard shortcuts still work.
+            # Colour swatches show no hover text.
             if button in tuple(self.pen_buttons.values()) + tuple(self.highlight_buttons.values()):
                 button.setToolTip('')
             elif button.objectName() == 'toolButton':
@@ -2822,48 +3014,33 @@ class App(QMainWindow):
         assign(self.header_single_button, 'Ctrl+1', 'Single View')
         assign(self.header_split_button, 'Ctrl+Shift+V', 'Split View')
         assign(self.header_combine_button, 'Ctrl+Shift+M', 'Combine PDF')
-        assign(self.header_sign_button, 'Ctrl+Shift+S', 'Sign')
         assign(self.help_button, 'F1', 'Help')
         assign(self.about_button, 'Ctrl+Alt+A', 'About')
         tool_keys = {
             'Move':'Alt+1','Select Text':'Ctrl+Alt+T','Pen':'Alt+2','Highlighter':'Alt+3','Eraser':'Alt+4',
-            'Tick':'Alt+5','Cross':'Alt+6','Line':'Alt+7','Arrow':'Alt+8',
-            'Text':'Alt+9','Marks':'Alt+0','Total Marks':'Ctrl+Alt+M','Emoji':'Ctrl+Alt+E',
-            'Exclamation':'Ctrl+Shift+1','Question':'Ctrl+Shift+2','Star':'Ctrl+Shift+3'
+            'Line':'Alt+7','Arrow':'Alt+8',
+            'Text':'Alt+9','Sigma Area':'Ctrl+M','Total Marks':'Ctrl+Alt+M','Emoji':'Ctrl+Alt+E'
         }
         for name,button in self.tool_buttons.items():
             keys = tool_keys.get(name)
             if not keys:
-                assign(button, '', name)
+                single_key = {'Tick':'V', 'Cross':'N', 'Marks':'B', 'Section Sum':'M', 'Exclamation':'!', 'Question':'?', 'Star':'*'}.get(name)
+                if single_key:
+                    assign(button, single_key, 'Part Marks' if name == 'Marks' else name)
                 continue
-            title = {'Move':'Select','Marks':'Part Marks'}.get(name,name)
-            assign(button,keys,title)
+            title = {'Move':'Select','Marks':'Part Marks','Sigma Area':'Area Sum'}.get(name,name)
+            assign(button, keys, title)
             shortcut=QShortcut(QKeySequence(keys),self)
             shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
             shortcut.activated.connect(self.show_emoji_window if name == 'Emoji' else (lambda n=name: self.select_tool(n)))
             self._extra_shortcuts.append(shortcut)
-        for index,color in enumerate(INKS):
-            keys=(f'Ctrl+Alt+Shift+{index+1}' if index < 3 else 'Ctrl+Shift+4')
-            name=['Black','Blue','Red','Green'][index]
-            assign(self.pen_buttons[color], keys, name + ' pen colour')
-            shortcut=QShortcut(QKeySequence(keys),self)
-            shortcut.activated.connect(lambda c=color: self.set_pen_color(c))
-            self._extra_shortcuts.append(shortcut)
-        for index,color in enumerate(HIGHLIGHTS):
-            keys=f'Ctrl+Shift+{index+5}'
-            name=['Yellow','Green','Pink','Light blue'][index]
-            assign(self.highlight_buttons[color],keys,name + ' highlighter colour')
-            shortcut=QShortcut(QKeySequence(keys),self)
-            shortcut.activated.connect(lambda c=color: self.set_highlight_color(c))
-            self._extra_shortcuts.append(shortcut)
-
         # Approved top-ribbon tooltip format: one single line, shortcut once.
         # Shortcuts are bound above or by the existing active-PDF QActions.
         ribbon_tips = {
             'Open PDF': 'Open (Ctrl+O)',
             'Close': 'Close (Ctrl+W)',
             'Save': 'Save (Ctrl+S)',
-            'Save As': 'Save As (Ctrl+Alt+Shift+S)',
+            'Save As': 'Save As (Ctrl+Shift+S)',
             'Undo': 'Undo (Ctrl+Z)',
             'Redo': 'Redo (Ctrl+Y)',
             '−': 'Zoom Out',
@@ -2878,9 +3055,9 @@ class App(QMainWindow):
             (self.thumbnail_toggle, 'Pages'),
             (self.shared_header_buttons['Image PDF'], 'Image PDF (Ctrl+Shift+I)'),
             (self.header_combine_button, 'Combine PDF (Ctrl+Shift+M)'),
-            (self.shared_header_buttons['↻'], 'Rotate CW'),
-            (self.shared_header_buttons['↺'], 'Rotate CCW'),
-            (self.header_sign_button, 'Sign (Ctrl+Shift+S)'),
+            (self.shared_header_buttons['↻'], 'Rotate CW (Ctrl+R)'),
+            (self.shared_header_buttons['↺'], 'Rotate CCW (Ctrl+Shift+R)'),
+            (self.header_sign_button, 'Sign'),
         ):
             widget.setToolTip(tip)
 
@@ -3062,7 +3239,7 @@ class App(QMainWindow):
         self.header_combine_button=combine_button
         self.top_buttons['Combine PDF']=combine_button
         # Sign is directly adjacent to Combine PDF, without a separator.
-        sign_button=ribbon_button('Sign','Sign','Manage signatures (Ctrl+Shift+S)',self.show_signature_manager,'Sign',52)
+        sign_button=ribbon_button('Sign','Sign','Manage signatures',self.show_signature_manager,'Sign',52)
         self.header_sign_button=sign_button
         self.top_buttons['Sign']=sign_button
         separator()
@@ -3443,6 +3620,22 @@ class App(QMainWindow):
         self.student_nav_end_spacer=QWidget()
         self.student_nav_end_spacer.setMinimumWidth(0)
         student_pages.addWidget(self.student_nav_end_spacer)
+        student_save_actions=QHBoxLayout()
+        student_save_actions.setContentsMargins(0,0,0,0)
+        student_save_actions.setSpacing(3)
+        self.student_bottom_save=QPushButton('Save')
+        self.student_bottom_save.setObjectName('compactPageButton')
+        self.student_bottom_save.setToolTip('Save Document 2, regardless of the active pane')
+        self.student_bottom_save.setFixedHeight(27)
+        self.student_bottom_save.clicked.connect(self.save_pdf)
+        self.student_bottom_save_as=QPushButton('Save As')
+        self.student_bottom_save_as.setObjectName('compactPageButton')
+        self.student_bottom_save_as.setToolTip('Save Document 2 to a new PDF file')
+        self.student_bottom_save_as.setFixedHeight(27)
+        self.student_bottom_save_as.clicked.connect(self.save_as)
+        student_save_actions.addWidget(self.student_bottom_save)
+        student_save_actions.addWidget(self.student_bottom_save_as)
+        student_footer_grid.addLayout(student_save_actions,0,2)
         self.scroll=QScrollArea();self.scroll.setObjectName('pageArea');self.scroll.setWidgetResizable(False)
         self.scroll.viewport().setStyleSheet('background:#858585;')
         self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
@@ -3481,7 +3674,7 @@ class App(QMainWindow):
             rl.addWidget(b._caption_tile,len(self._tool_tiles)-1,0,Qt.AlignmentFlag.AlignHCenter)
             self.tool_buttons[name]=b
         # No group divider: the compact 3D icons read as one continuous palette.
-        for name,symbol in [('Tick','✓'),('Cross','✗'),('Line','╱'),('Arrow','➜'),('Text','T'),('Marks','123'),('Total Marks','Σ'),('Exclamation','❗'),('Question','❓'),('Star','⭐'),('Emoji','☺')]:
+        for name,symbol in [('Tick','✓'),('Cross','✗'),('Line','╱'),('Arrow','➜'),('Text','T'),('Marks','123'),('Section Sum','ΣS'),('Sigma Area','ΣA'),('Total Marks','Σ'),('Exclamation','❗'),('Question','❓'),('Star','⭐'),('Emoji','☺')]:
             b=self.mark_button(symbol,name)
             b.clicked.connect((lambda checked:self.show_emoji_window()) if name=='Emoji' else (lambda checked,n=name:self.select_tool(n)))
             b.mouseDoubleClickEvent=(lambda event:self.show_emoji_window()) if name=='Emoji' else (lambda event,n=name:self.show_tool_settings(n))
@@ -3493,13 +3686,13 @@ class App(QMainWindow):
         original_settings=QWidget()
         settings_layout=QVBoxLayout(original_settings)
         settings_layout.setContentsMargins(0,0,0,0)
-        rl.addWidget(original_settings,12,0)
+        rl.addWidget(original_settings,len(self._tool_tiles),0)
         rl= settings_layout
         rl.addSpacing(9)  # clear separation before the first settings label
         rl.addWidget(QLabel('Tick Size',objectName='sectionTitle'))
-        self.stamp_slider=self.labeled_slider(rl,12,18,14,self.set_stamp_size,'px')
+        self.stamp_slider=self.labeled_slider(rl,5,36,self.stamp_size,self.set_stamp_size,'px')
         rl.addWidget(QLabel('Cross Size',objectName='sectionTitle'))
-        self.cross_slider=self.labeled_slider(rl,8,18,14,self.set_cross_size,'px')
+        self.cross_slider=self.labeled_slider(rl,5,36,self.cross_size,self.set_cross_size,'px')
         rl.addWidget(QLabel('Emoji Size',objectName='sectionTitle'))
         self.emoji_slider=self.labeled_slider(rl,8,18,14,self.set_emoji_size,'px')
         # Separate backing sliders let the header's Size control remember the
@@ -3507,10 +3700,10 @@ class App(QMainWindow):
         self.symbol_size_sliders = {}
         for symbol_name in ('Exclamation','Question','Star'):
             symbol_slider=QSlider(Qt.Orientation.Horizontal)
-            symbol_slider.setRange(8,48)
+            symbol_slider.setRange(5,36)
             symbol_slider.setValue(self.symbol_sizes[symbol_name])
             symbol_slider.valueChanged.connect(
-                lambda value, n=symbol_name: self.symbol_sizes.__setitem__(n,value))
+                lambda value, n=symbol_name: self._set_special_symbol_size(n,value))
             self.symbol_size_sliders[symbol_name]=symbol_slider
         self.select_tool('Move')
         rl.addWidget(QLabel('Tool Settings',objectName='groupTitle'))
@@ -3544,7 +3737,7 @@ class App(QMainWindow):
         rl.addWidget(QLabel('Opacity',objectName='sectionTitle'))
         self.opacity_slider=self.labeled_slider(rl,10,85,40,self.set_opacity,'%')
         rl.addWidget(QLabel('Eraser Size',objectName='sectionTitle'))
-        self.eraser_slider=self.labeled_slider(rl,12,18,14,self.set_eraser_size,'px')
+        self.eraser_slider=self.labeled_slider(rl,5,36,self.eraser_size,self.set_eraser_size,'px')
         rl.addWidget(QLabel('Text Size',objectName='sectionTitle'))
         self.text_font_slider=self.labeled_slider(rl,5,36,self.text_font_size,self.set_text_font_size,'px')
         rl.addWidget(QLabel('Marks Size',objectName='sectionTitle'))
@@ -3698,6 +3891,22 @@ class App(QMainWindow):
         self.rubric_nav_end_spacer=QWidget()
         self.rubric_nav_end_spacer.setMinimumWidth(0)
         rubric_pages.addWidget(self.rubric_nav_end_spacer)
+        rubric_save_actions=QHBoxLayout()
+        rubric_save_actions.setContentsMargins(0,0,0,0)
+        rubric_save_actions.setSpacing(3)
+        self.rubric_bottom_save=QPushButton('Save')
+        self.rubric_bottom_save.setObjectName('compactPageButton')
+        self.rubric_bottom_save.setToolTip('Save Document 1, regardless of the active pane')
+        self.rubric_bottom_save.setFixedHeight(27)
+        self.rubric_bottom_save.clicked.connect(lambda checked=False: self.save_rubric(False))
+        self.rubric_bottom_save_as=QPushButton('Save As')
+        self.rubric_bottom_save_as.setObjectName('compactPageButton')
+        self.rubric_bottom_save_as.setToolTip('Save Document 1 to a new PDF file')
+        self.rubric_bottom_save_as.setFixedHeight(27)
+        self.rubric_bottom_save_as.clicked.connect(lambda checked=False: self.save_rubric(True))
+        rubric_save_actions.addWidget(self.rubric_bottom_save)
+        rubric_save_actions.addWidget(self.rubric_bottom_save_as)
+        rubric_footer_grid.addLayout(rubric_save_actions,0,2)
         self.ref_scroll=QScrollArea();self.ref_scroll.setObjectName('pageArea');self.ref_scroll.setWidgetResizable(False)
         self.ref_scroll.viewport().setStyleSheet('background:#858585;')
         self.ref_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
@@ -3935,7 +4144,7 @@ class App(QMainWindow):
 
         ''')
         self._ui_refresh_settings()
-        for shortcut,fn in [('Ctrl+O',self.open_active_pdf),('Ctrl+S',self.save_active_pdf),('Ctrl+Alt+Shift+S',self.save_active_as),('Ctrl+Z',self.undo_active_pdf),('Ctrl+Y',self.redo_active_pdf)]:
+        for shortcut,fn in [('Ctrl+O',self.open_active_pdf),('Ctrl+S',self.save_active_pdf),('Ctrl+Shift+S',self.save_active_as),('Ctrl+Z',self.undo_active_pdf),('Ctrl+Y',self.redo_active_pdf)]:
             a=QAction(self);a.setShortcut(shortcut);a.triggered.connect(fn);self.addAction(a)
     def _shared_on_rubric(self):
         return self._active_pdf_side == 'rubric'
@@ -4047,6 +4256,18 @@ class App(QMainWindow):
     def rotate_active_ccw(self):
         if self._shared_on_rubric(): self.rotate_rubric_page_counterclockwise()
         else: self.rotate_page_counterclockwise()
+
+    _MANUAL_ZOOM_LEVELS = tuple(v / 100 for v in (25, 35, 50, 65, 75, 90, 100, 110, 125, 150, 175, 200, 250, 300, 400, 500))
+
+    @classmethod
+    def _next_manual_zoom(cls, current, direction, steps=1):
+        levels = cls._MANUAL_ZOOM_LEVELS
+        for _ in range(max(1, steps)):
+            if direction > 0:
+                current = next((v for v in levels if v > current + 1e-6), levels[-1])
+            else:
+                current = next((v for v in reversed(levels) if v < current - 1e-6), levels[0])
+        return current
 
     def zoom_active_in(self):
         if self._shared_on_rubric(): self.scale_rubric_zoom(1.2)
@@ -4322,6 +4543,11 @@ class App(QMainWindow):
             self._ui_refresh_settings()
 
     def eventFilter(self, watched, event):
+        if (event.type()==QEvent.Type.KeyPress and event.key()==Qt.Key.Key_Escape
+                and getattr(self,'_mark_paste_pending',False)):
+            self._mark_paste_pending=False
+            self.statusBar().showMessage('Paste cancelled.',2000)
+            return True
         if event.type() == QEvent.Type.Hide and hasattr(self, 'annotation_font_combo'):
             if watched is self.annotation_font_combo.view():
                 self._restore_live_text_focus()
@@ -4357,23 +4583,93 @@ class App(QMainWindow):
                     bar.setValue(bar.value() - amount)
                     event.accept()
                     return True
-        # Page Up/Down move one page; Ctrl+Page Up/Down go to first/last.
+        # Page Up/Down move one page; Ctrl+Home/End go to first/last.
         # Up/Down arrow keys scroll the selected PDF by a small amount.
         # Never capture these keys while a text or numeric input is being edited.
         if event.type() == QEvent.Type.KeyPress and self.isActiveWindow():
             focused = QApplication.focusWidget()
             editing = isinstance(focused, (QLineEdit, QTextEdit, QPlainTextEdit,
                                            QAbstractSpinBox, QComboBox))
+            if (not editing and event.key() == Qt.Key.Key_Delete
+                    and event.modifiers() == Qt.KeyboardModifier.NoModifier
+                    and QApplication.activeModalWidget() is None
+                    and QApplication.activePopupWidget() is None
+                    and self.tool == 'Move'
+                    and self._selected_annotation(include_all=True) is not None):
+                if not event.isAutoRepeat():
+                    self.delete_selected_annotation()
+                event.accept()
+                return True
+            quick_text = event.text().lower()
+            quick_modifiers = event.modifiers()
+            quick_allowed = (quick_modifiers == Qt.KeyboardModifier.NoModifier or
+                             (quick_text in ('!', '?', '*') and not
+                              (quick_modifiers & ~(Qt.KeyboardModifier.ShiftModifier |
+                                                    Qt.KeyboardModifier.KeypadModifier))))
+            if (event.key() == Qt.Key.Key_B and quick_allowed and not quick_text):
+                quick_text = 'b'
+            # Part Marks only: commit the number before changing tools, so
+            # the next PDF click is available to place the new annotation.
+            numeric_editor = focused
+            if not isinstance(numeric_editor, (PartMarksEdit, RubricMarksEdit)) and isinstance(focused, QWidget):
+                numeric_editor = focused.parentWidget()
+            if quick_text == 'b' and not editing and not isinstance(numeric_editor, (PartMarksEdit, RubricMarksEdit)):
+                active_pages = self.rubric_pages if self._active_pdf_side == 'rubric' else self.student_pages
+                numeric_editor = next((page.editor for page in active_pages
+                                       if isinstance(getattr(page, 'editor', None), (PartMarksEdit, RubricMarksEdit))), numeric_editor)
+            if (isinstance(numeric_editor, (PartMarksEdit, RubricMarksEdit))
+                    and numeric_editor.canvas.editor is numeric_editor
+                    and quick_allowed
+                    and QApplication.activeModalWidget() is None
+                    and QApplication.activePopupWidget() is None):
+                quick_tool = {'v': 'Tick', 'n': 'Cross', 'b': 'Marks', 'm': 'Section Sum', '!': 'Exclamation', '?': 'Question', '*': 'Star'}.get(quick_text)
+                if quick_tool is not None:
+                    if not event.isAutoRepeat():
+                        canvas = numeric_editor.canvas
+                        value = numeric_editor.toPlainText()
+                        # An empty box can be cancelled; an incomplete decimal
+                        # must be corrected rather than triggering a warning.
+                        if not value or (re.fullmatch(r'[0-9]+(?:\.[0-9]*)?|\.[0-9]+', value)
+                                         and Decimal(value) <= Decimal('10000')):
+                            self._activate_pdf_side('rubric' if isinstance(canvas, RubricCanvas) else 'student')
+                            canvas.finish_editor()
+                            canvas._suppress_marks_click = False
+                            self.select_tool(quick_tool)
+                            canvas.setFocus(Qt.FocusReason.OtherFocusReason)
+                    event.accept()
+                    return True
             if not editing:
                 key = event.key()
                 modifiers = event.modifiers()
                 side = self._active_pdf_side
                 loaded = self.rubric_doc if side == 'rubric' else self.doc
-                if loaded is not None and key in (Qt.Key.Key_PageUp, Qt.Key.Key_PageDown):
-                    if modifiers == Qt.KeyboardModifier.ControlModifier:
-                        self.jump_active_pdf_to_end(last=(key == Qt.Key.Key_PageDown))
+                # Single-letter marking shortcuts: never intercept annotation typing,
+                # input controls, modal dialogs, or non-Latin keyboard input.
+                if (loaded is not None and quick_allowed
+                        and QApplication.activeModalWidget() is None
+                        and QApplication.activePopupWidget() is None
+                        and not any(getattr(page, 'editor', None) is not None
+                                    for page in (list(getattr(self, 'student_pages', [])) +
+                                                 list(getattr(self, 'rubric_pages', []))))):
+                    quick_tools = {'v': 'Tick', 'n': 'Cross', 'b': 'Marks', 'm': 'Section Sum', '!': 'Exclamation', '?': 'Question', '*': 'Star'}
+                    quick_tool = quick_tools.get(quick_text)
+                    if quick_tool is not None:
+                        if not event.isAutoRepeat():
+                            self.select_tool(quick_tool)
+                            # A deliberate shortcut starts a fresh placement.
+                            pages = self.rubric_pages if side == 'rubric' else self.student_pages
+                            for page in pages:
+                                page._suppress_marks_click = False
+                            canvas = self.ref_image if side == 'rubric' else self.canvas
+                            if canvas is not None and canvas.isVisible():
+                                canvas.setFocus(Qt.FocusReason.OtherFocusReason)
                         event.accept()
                         return True
+                if loaded is not None and key in (Qt.Key.Key_Home, Qt.Key.Key_End) and modifiers == Qt.KeyboardModifier.ControlModifier:
+                    self.jump_active_pdf_to_end(last=(key == Qt.Key.Key_End))
+                    event.accept()
+                    return True
+                if loaded is not None and key in (Qt.Key.Key_PageUp, Qt.Key.Key_PageDown):
                     if modifiers == Qt.KeyboardModifier.NoModifier:
                         self.navigate_active_pdf(-1 if key == Qt.Key.Key_PageUp else 1)
                         event.accept()
@@ -4422,15 +4718,17 @@ class App(QMainWindow):
             if angle and watched in student_targets and self.doc:
                 # At the zoom boundary consume repeat wheel events without
                 # re-rendering the page or forwarding them as scroll events.
-                if not ((angle > 0 and self.zoom >= 3.50 - 1e-9) or
-                        (angle < 0 and self.zoom <= .30 + 1e-9)):
-                    self.scale_zoom(1.2 ** (angle / 120.0))
+                if not ((angle > 0 and self.zoom >= 5.0 - 1e-9) or
+                        (angle < 0 and self.zoom <= .25 + 1e-9)):
+                    self.scale_zoom(1.2 if angle > 0 else 1/1.2,
+                                    max(1, round(abs(angle) / 120)))
                 event.accept()
                 return True
             if angle and watched in rubric_targets and self.rubric_doc:
-                if not ((angle > 0 and self.ref_zoom >= 3.50 - 1e-9) or
-                        (angle < 0 and self.ref_zoom <= .30 + 1e-9)):
-                    self.scale_rubric_zoom(1.2 ** (angle / 120.0))
+                if not ((angle > 0 and self.ref_zoom >= 5.0 - 1e-9) or
+                        (angle < 0 and self.ref_zoom <= .25 + 1e-9)):
+                    self.scale_rubric_zoom(1.2 if angle > 0 else 1/1.2,
+                                           max(1, round(abs(angle) / 120)))
                 event.accept()
                 return True
         return super().eventFilter(watched,event)
@@ -4640,7 +4938,7 @@ class App(QMainWindow):
         note.setWordWrap(True)
         text_layout.addWidget(note)
         text_layout.addStretch(1)
-        meta = QLabel('Version 11.1.2  •  2026  •  Mohamed Jameel')
+        meta = QLabel('Version 11.1.3  •  2026  •  Mohamed Jameel')
         meta.setObjectName('aboutMeta')
         text_layout.addWidget(meta)
         area.setWidget(content)
@@ -4718,7 +5016,7 @@ class App(QMainWindow):
     def _ui_current_size_widget(self):
         names = {'Pen':'pen_slider','Highlighter':'highlighter_slider',
                  'Eraser':'eraser_slider','Tick':'stamp_slider','Cross':'cross_slider',
-                 'Text':'text_font_slider','Marks':'text_slider','Total Marks':'text_slider',
+                 'Text':'text_font_slider','Marks':'text_slider','Section Sum':'text_slider','Sigma Area':'text_slider','Total Marks':'text_slider',
                  'Emoji':'emoji_slider'}
         if self.tool in ('Exclamation','Question','Star'):
             return self.symbol_size_sliders.get(self.tool)
@@ -4734,6 +5032,8 @@ class App(QMainWindow):
         return None
 
     def _set_live_annotation_property(self, editor, key, value):
+        if key == "size" and self._annotation_tool(editor.mark) == "Marks":
+            value = max(5,min(18,value))
         if isinstance(editor.mark, dict):
             editor.mark[key] = value
         else:
@@ -4788,7 +5088,7 @@ class App(QMainWindow):
         slider=self._ui_current_size_widget()
         self.top_size_slider.blockSignals(True)
         if slider is not None:
-            self.top_size_slider.setRange(slider.minimum(),slider.maximum())
+            self.top_size_slider.setRange(slider.minimum(),18 if selected == "Marks" else slider.maximum())
             self.top_size_slider.setValue(self.annotation_sizes.get(selected,slider.value()))
             self.top_size_slider.setEnabled(True)
             actual = slider.value()*0.5 if selected=='Pen' else self.top_size_slider.value()
@@ -4799,14 +5099,14 @@ class App(QMainWindow):
         target = annotation
         if target:
             mark = target[1]
-            self.top_size_slider.setRange(5,36)
+            self.top_size_slider.setRange(5,18 if self._annotation_tool(mark) == "Marks" else 36)
             self.top_size_slider.setValue(round(self._annotation_get(mark,'size',9)))
             self.top_size_slider.setEnabled(True)
             self.top_size_value.setText(f'{self.top_size_slider.value()} px')
         self.top_size_slider.blockSignals(False)
         if hasattr(self,'annotation_font_combo'):
             self.annotation_font_combo.blockSignals(True)
-            self.annotation_font_combo.setEnabled(bool(target) or selected in self.annotation_families)
+            self.annotation_font_combo.setEnabled(self._annotation_tool(target[1]) in self.annotation_families if target else selected in self.annotation_families)
             family = self._annotation_get(target[1],'font_family','Segoe UI') if target else self._preferred_annotation_font(selected)
             self.annotation_font_combo.setCurrentFont(QFont(family))
             self.annotation_font_combo.blockSignals(False)
@@ -4878,43 +5178,114 @@ class App(QMainWindow):
     def _annotation_get(mark,key,default):
         return mark.get(key,default) if isinstance(mark,dict) else getattr(mark,key,default)
 
-    def _selected_annotation(self):
+    def _selected_annotation(self, include_all=False):
         selection = self.annotation_selection
         if selection is None:
             return None
         canvas,mark = selection
-        if self.split_mode and ((self._active_pdf_side == 'rubric') != isinstance(mark,dict)):
+        is_rubric = isinstance(canvas,RubricCanvas)
+        if self.split_mode and ((self._active_pdf_side == 'rubric') != is_rubric):
             return None
-        items = (self.rubric_marks if isinstance(mark,dict) else self.strokes).get(canvas.page_index,[])
-        pages = self.rubric_pages if isinstance(mark,dict) else self.student_pages
+        store = (self.rubric_marks if isinstance(mark,dict) else self.rubric_strokes) if is_rubric else self.strokes
+        items = store.get(canvas.page_index,[])
+        pages = self.rubric_pages if is_rubric else self.student_pages
         if not any(m is mark for m in items) or not any(c is canvas for c in pages):
             self.annotation_selection = None
             return None
+        # Newly selectable drawing objects retain their original formatting controls.
+        if not include_all and self._annotation_tool(mark) not in (
+                'Text','Marks','Section Sum','Sigma Area','Total Marks',
+                'Tick','Cross','Exclamation','Question','Star'):
+            return None
         return selection
+
+    def delete_selected_annotation(self):
+        if self.tool != 'Move':
+            return False
+        if any(getattr(page, 'editor', None) is not None for page in
+               self.student_pages + self.rubric_pages):
+            return False
+        target = self._selected_annotation(include_all=True)
+        if not target:
+            return False
+        canvas, mark = target
+        rubric = isinstance(canvas, RubricCanvas)
+        store = (self.rubric_marks if isinstance(mark, dict) else self.rubric_strokes) if rubric else self.strokes
+        items = store.get(canvas.page_index, [])
+        index = next((i for i, item in enumerate(items) if item is mark), None)
+        if index is None:
+            return False
+        if rubric:
+            self.record_rubric_action()
+        else:
+            self.record_action()
+        items.pop(index)
+        canvas.selected_signature = None
+        self._select_annotation(None, None)
+        if rubric:
+            self.rubric_dirty = True
+            self.update_marks_total()
+            self.update_all_rubric_pages()
+            self._update_document_heading('rubric')
+        else:
+            self.set_dirty(True)
+            self.update_all_student_pages()
+            self._update_document_heading('student')
+        self.update_actions()
+        return True
 
     def _select_annotation(self,canvas,mark,refresh=True):
         old = self.annotation_selection
         self.annotation_selection = (canvas,mark) if mark is not None else None
         if old:
-            try: old[0].update()
+            try:
+                if getattr(old[0], 'selected_signature', None) is old[1] and old[1] is not mark:
+                    old[0].selected_signature = None
+                old[0].update()
             except RuntimeError: pass
         if canvas is not None: canvas.update()
         if refresh: self._ui_refresh_settings()
 
     def _paint_annotation_outline(self,canvas,painter,scale):
-        target = self._selected_annotation()
+        target = self._selected_annotation(include_all=True)
         if not target or target[0] is not canvas: return
         mark = target[1]
+        if not isinstance(mark, dict) and mark.tool == 'Signature':
+            return  # Existing signature selection and resize handles.
+        if not isinstance(mark, dict) and mark.tool in ('Pen','Highlighter','Line','Arrow'):
+            if not mark.points: return
+            xs, ys = zip(*mark.points)
+            margin = max(3.0, mark.size * scale / 2 + 2)
+            painter.save()
+            painter.setPen(QPen(QColor('#2982d4'),1,Qt.PenStyle.DashLine))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(QRectF(min(xs)*scale-margin,min(ys)*scale-margin,
+                                   (max(xs)-min(xs))*scale+2*margin,
+                                   (max(ys)-min(ys))*scale+2*margin))
+            painter.restore()
+            return
         if isinstance(canvas.editor, GrowingTextEdit) and mark is canvas.edit_mark:
             return
         get = lambda key,default: self._annotation_get(mark,key,default)
         x,y = (mark['x'],mark['y']) if isinstance(mark,dict) else mark.points[0]
+        if not isinstance(mark,dict) and mark.tool in ('Tick','Cross','Exclamation','Question','Star'):
+            painter.save()
+            painter.translate(x*scale,y*scale)
+            painter.rotate(getattr(mark,'angle',0)%360)
+            painter.setPen(QPen(QColor('#2982d4'),1,Qt.PenStyle.DashLine))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            extent=mark.size*scale
+            painter.drawRect(QRectF(-3,-3,extent+6,extent+6))
+            painter.restore()
+            return
         font = QFont(get('font_family','Segoe UI'))
         font.setPixelSize(max(1,round(get('size',9))))
         fm = QFontMetricsF(font)
         lines = get('text','').splitlines() or ['']
         w = get('text_width',0) or max(fm.horizontalAdvance(t) for t in lines)+8
         h = get('text_height',0) or fm.lineSpacing()*len(lines)+8
+        if self._annotation_tool(mark) == 'Marks':
+            w, h = 58, 23
         if get('text_direction','ltr') == 'rtl': x -= w
         painter.save()
         painter.setPen(QPen(QColor('#2982d4'),1,Qt.PenStyle.DashLine))
@@ -4926,11 +5297,18 @@ class App(QMainWindow):
         target = self._selected_annotation()
         if not target: return False
         canvas,mark = target
+        if key == "size" and self._annotation_tool(mark) == "Marks":
+            value = max(5,min(18,value))
         if self._annotation_get(mark,key,None) == value: return True
-        if isinstance(mark,dict):
+        if isinstance(canvas,RubricCanvas):
             self.record_rubric_action()
-            mark[key] = value
+            if isinstance(mark,dict):
+                mark[key] = value
+            else:
+                setattr(mark,key,value)
             self.rubric_dirty = True
+            if not isinstance(mark,dict):
+                self._update_document_heading('rubric')
         else:
             self.record_action()
             setattr(mark,key,value)
@@ -5012,20 +5390,35 @@ class App(QMainWindow):
         else:
             self._change_annotation('font_family',font.family())
 
-    def _load_annotation_size(self,tool):
+    def _load_annotation_size(self,tool,default=9):
         try:
-            return max(5,min(36,int(self.folder_settings.value('annotation/size_by_tool/'+tool,9))))
+            return max(5,min(18 if tool == 'Marks' else 36,int(self.folder_settings.value('annotation/size_by_tool/'+tool,default))))
         except (ValueError,TypeError):
-            return 9
+            return default
 
     @staticmethod
     def _annotation_tool(mark):
         if isinstance(mark,dict):
-            return {'text':'Text','part':'Marks','total':'Total Marks'}.get(mark.get('type'),'Marks')
+            return {'text':'Text','part':'Marks','section':'Section Sum','area':'Sigma Area','total':'Total Marks'}.get(mark.get('type'),'Marks')
         return mark.tool
 
     def _remember_annotation_size(self,tool,value):
-        if tool in self.annotation_sizes:
+        if tool in ('Tick','Cross','Exclamation','Question','Star'):
+            value=max(5,min(36,int(value)))
+            if tool=='Tick':
+                self.stamp_size=value
+                slider=getattr(self,'stamp_slider',None)
+            elif tool=='Cross':
+                self.cross_size=value
+                slider=getattr(self,'cross_slider',None)
+            else:
+                self.symbol_sizes[tool]=value
+                slider=getattr(self,'symbol_size_sliders',{}).get(tool)
+            self.folder_settings.setValue('annotation/size_by_tool/'+tool,value)
+            if slider is not None and slider.value()!=value:
+                slider.setValue(value)
+        elif tool in self.annotation_sizes:
+            value = max(5,min(18 if tool == "Marks" else 36,int(value)))
             self.annotation_sizes[tool]=int(value)
             self.folder_settings.setValue('annotation/size_by_tool/'+tool,int(value))
 
@@ -5060,6 +5453,21 @@ class App(QMainWindow):
             self.top_opacity_value.setText(str(value)+'%')
 
     def _ui_three_d_icon(self,name):
+        if name in ('Section Sum','Sigma Area'):
+            pix=QPixmap(96,96)
+            pix.fill(Qt.GlobalColor.transparent)
+            painter=QPainter(pix)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            original=self._ui_three_d_icon('Total Marks').pixmap(96,96)
+            painter.drawPixmap(QRectF(0,17,58,62), original, QRectF(original.rect()))
+            font=QFont('Segoe UI'); font.setBold(True); font.setPixelSize(52)
+            painter.setFont(font)
+            for dx,dy,col in ((2,3,'#861017'),(1,1,'#bd1820'),(0,0,'#ef3340')):
+                painter.setPen(QColor(col))
+                painter.drawText(QRectF(51+dx,18+dy,43,60),Qt.AlignmentFlag.AlignCenter,'A' if name=='Sigma Area' else 'S')
+            painter.end()
+            return QIcon(pix)
         if name == 'Select Text':
             # Borderless, transparent 3D white I-beam. Weight and 28-pixel
             # display scale match the existing raised marking symbols.
@@ -5494,6 +5902,8 @@ class App(QMainWindow):
             'Emoji':[('Emoji size','emoji_slider')],
             'Text':[('Text size','text_font_slider')],
             'Marks':[('Marks size','text_slider')],
+            'Section Sum':[('Section sum size','text_slider')],
+            'Sigma Area':[('Area sum size','text_slider')],
             'Total Marks':[('Total marks size','text_slider')]
         }
         for caption,attr in setting.get(name,[]):
@@ -5501,7 +5911,7 @@ class App(QMainWindow):
             if original is None: continue
             content_layout.addWidget(QLabel(caption))
             slider=QSlider(Qt.Orientation.Horizontal)
-            slider.setRange(original.minimum(),original.maximum())
+            slider.setRange(original.minimum(),18 if name == "Marks" else original.maximum())
             slider.setValue(original.value())
             slider.valueChanged.connect(original.setValue)
             original.valueChanged.connect(slider.setValue)
@@ -5548,9 +5958,141 @@ class App(QMainWindow):
         QTimer.singleShot(0, lambda d=dialog: (d.raise_(), d.activateWindow())
                           if d.isVisible() else None)
 
+    def mark_context_menu(self, canvas, event, point, mark, rubric):
+        # Reuse linked-mark clipboard and placement; do not copy numeric values
+        # as new original marks. Right-click Paste places at the clicked point.
+        can_copy = mark is not None and self._annotation_tool(mark) in (
+            'Marks', 'Section Sum', 'Sigma Area', 'Total Marks')
+        clip = self._mark_clipboard
+        doc = self.rubric_doc if rubric else self.doc
+        can_paste = bool(clip and clip[0] == rubric and clip[1] is doc)
+        if not can_copy and not can_paste:
+            return False
+        # Keep the existing text annotation editing menu intact.
+        if mark is not None and self._annotation_tool(mark) == 'Text':
+            return False
+        if rubric:
+            self.rubric_page = canvas.page_index
+            self.ref_image = canvas
+        else:
+            self.page_index = canvas.page_index
+            self.canvas = canvas
+        self._active_pdf_side = 'rubric' if rubric else 'student'
+        self._mark_paste_pending = False
+        if can_copy:
+            self._select_annotation(canvas, mark)
+        canvas.setCursor(Qt.CursorShape.ArrowCursor)
+        menu = QMenu(canvas)
+        menu.setStyleSheet(CONTEXT_MENU_STYLE)
+        copy_action = menu.addAction('Copy Mark')
+        paste_action = menu.addAction('Paste Mark')
+        copy_action.setEnabled(can_copy)
+        paste_action.setEnabled(can_paste)
+        chosen = menu.exec(event.globalPos())
+        if chosen is copy_action:
+            self.copy_linked_mark()
+        elif chosen is paste_action:
+            self.arm_linked_mark_paste()
+            self.place_linked_mark(canvas, point, rubric)
+        event.accept()
+        return True
+
+    def copy_linked_mark(self):
+        if self._live_text_editor() is not None: return
+        selected = self._selected_annotation()
+        if not selected: return
+        canvas, mark = selected
+        rubric = isinstance(canvas, RubricCanvas)
+        kind = self._annotation_tool(mark)
+        if kind not in ('Marks','Section Sum','Sigma Area','Total Marks'): return
+        import uuid
+        get = lambda key, default='': self._annotation_get(mark,key,default)
+        source = get('linked_source') or get('mark_id')
+        if not source:
+            source = uuid.uuid4().hex
+            if rubric: mark['mark_id'] = source
+            else: mark.mark_id = source
+        self._mark_clipboard = (rubric, self.rubric_doc if rubric else self.doc, source, kind,
+                                get('size',9),get('color','#ed2024'),get('font_family','Segoe UI'))
+        self.statusBar().showMessage('Mark copied. Right-click Paste Mark, or Ctrl+V then click.',5000)
+
+    def arm_linked_mark_paste(self):
+        if self._live_text_editor() is not None or not self._mark_clipboard: return
+        self._mark_paste_pending = True
+        self.statusBar().showMessage('Click on a page of the original document to place the copied mark. Esc cancels.',6000)
+
+    @staticmethod
+    def _linked_mark_numeric_text(text):
+        # Strip display labels only from linked copies, never from originals.
+        for prefix in ('Section: ', 'Area: ', 'Total: '):
+            if text.startswith(prefix):
+                return text[len(prefix):].strip()
+        if text.startswith('[') and text.endswith(']'):
+            return text[1:-1].strip()
+        return text
+
+    def place_linked_mark(self,canvas,point,rubric):
+        if not getattr(self,'_mark_paste_pending',False): return False
+        self._mark_paste_pending = False
+        if not self._mark_clipboard: return True
+        side,doc,source,kind,size,color,family = self._mark_clipboard
+        if side != rubric or doc is not (self.rubric_doc if rubric else self.doc):
+            self.statusBar().showMessage('Linked marks can only be pasted into their original open document.',5000)
+            return True
+        pages = self.rubric_marks if rubric else self.strokes
+        original = next((m for marks in pages.values() for m in marks
+                         if self._annotation_get(m,'mark_id','')==source and not self._annotation_get(m,'linked_source','')),None)
+        if original is None:
+            self.statusBar().showMessage('The original mark no longer exists. Copy another mark.',5000)
+            return True
+        text = self._linked_mark_numeric_text(self._annotation_get(original,'text',''))
+        x,y = point
+        if rubric:
+            self.record_rubric_action()
+            mark = dict(x=x,y=y,text=text,type={'Marks':'part','Section Sum':'section','Sigma Area':'area','Total Marks':'total'}[kind],size=size,color=color,font_family=family,linked_source=source)
+            pages.setdefault(canvas.page_index,[]).append(mark)
+            self.rubric_dirty=True
+            self.update_marks_total()
+        else:
+            self.record_action()
+            mark=Stroke(kind,color,float(size),1.0,[point],text,font_family=family,linked_source=source)
+            pages.setdefault(canvas.page_index,[]).append(mark)
+            self.set_dirty(True)
+        self._select_annotation(canvas,mark)
+        canvas.update()
+        self.statusBar().showMessage('Linked mark placed. Right-click Paste Mark or Ctrl+V to copy again.',4000)
+        return True
+
+    def update_linked_marks(self):
+        for rubric,pages in ((False,self.strokes),(True,self.rubric_marks)):
+            get=self._annotation_get
+            originals={get(m,'mark_id',''):get(m,'text','') for marks in pages.values() for m in marks
+                       if get(m,'mark_id','') and not get(m,'linked_source','')}
+            changed=False
+            for marks in pages.values():
+                for m in marks:
+                    source=get(m,'linked_source','')
+                    if not source: continue
+                    text=self._linked_mark_numeric_text(originals.get(source,'[Source removed]'))
+                    if text==get(m,'text',''): continue
+                    if rubric: m['text']=text
+                    else: m.text=text
+                    changed=True
+            if changed:
+                if rubric:
+                    self.rubric_dirty=True
+                    if hasattr(self,'ref_image'): self.update_all_rubric_pages()
+                else:
+                    self.dirty=True
+                    if hasattr(self,'canvas'): self.update_all_student_pages()
+
     def copy_native_pdf_selection(self):
+        if self.tool == 'Move':
+            self.copy_linked_mark()
+            return
         if self.tool != 'Select Text':
             return
+        self._mark_clipboard = None
         preferred = self.ref_image if self._active_pdf_side == 'rubric' and hasattr(self,'ref_image') else self.canvas
         if not preferred._copy_selected_text():
             other = self.canvas if preferred is not self.canvas else getattr(self,'ref_image',None)
@@ -5558,6 +6100,28 @@ class App(QMainWindow):
                 other._copy_selected_text()
 
     def select_tool(self,name):
+        self._mark_paste_pending = False
+        if name!='Sigma Area':
+            for canvas in list(getattr(self,'student_pages',[]))+list(getattr(self,'rubric_pages',[])):
+                if getattr(canvas,'active',None) is not None and canvas.active.tool=='Area Preview':
+                    canvas.active=None;canvas.update()
+        if name=='Sigma Area' and not self.folder_settings.value('area_sum/hide_instructions',False,type=bool):
+            dialog=QMessageBox(self)
+            dialog.setWindowTitle('Area Sum')
+            dialog.setText('Drag a rectangle around the Part Marks on one PDF page. The subtotal appears near the bottom of the selected area; use Move to reposition it. The rectangle disappears, but its boundaries are retained during marking. Only Part Marks whose starting positions are inside the rectangle are counted. Grand Total is unchanged.')
+            dialog.setStandardButtons(QMessageBox.StandardButton.Ok)
+            checkbox=QCheckBox('Do not show this message again',dialog)
+            dialog.setCheckBox(checkbox);dialog.exec()
+            if checkbox.isChecked(): self.folder_settings.setValue('area_sum/hide_instructions',True)
+        if name=='Section Sum' and not self.folder_settings.value('section_sum/hide_instructions',False,type=bool):
+            dialog=QMessageBox(self)
+            dialog.setWindowTitle('Section Sum')
+            dialog.setText('Place a Section Sum box below the last Part Mark of a question, group of questions or assessment section.\n\nYou may place any number of Section Sum boxes before, during or after marking. No advance configuration is needed. Subtotals update automatically. For side-by-side pasted pages on one PDF page, use Area Sum instead.\n\nTotal Marks can be placed anywhere in the document and are calculated independently.')
+            dialog.setStandardButtons(QMessageBox.StandardButton.Ok)
+            checkbox=QCheckBox('Do not show this message again',dialog)
+            dialog.setCheckBox(checkbox)
+            dialog.exec()
+            if checkbox.isChecked(): self.folder_settings.setValue('section_sum/hide_instructions',True)
         if (self._floating_tool_dialog is not None and
                 self._floating_tool_name != name):
             self._floating_tool_dialog.close()
@@ -5567,6 +6131,13 @@ class App(QMainWindow):
             pass
         self._select_annotation(None,None,refresh=False)
         self.tool=name
+        if name == 'Marks':
+            # A fresh B/123 selection must behave identically on both sides.
+            # Clear any stale suppression flag after previous numeric entries.
+            for page in (list(getattr(self, 'student_pages', [])) +
+                         list(getattr(self, 'rubric_pages', []))):
+                if getattr(page, 'editor', None) is None:
+                    page._suppress_marks_click = False
         if name in self.annotation_sizes:
             slider = self._ui_current_size_widget()
             if name == 'Text':
@@ -5576,7 +6147,8 @@ class App(QMainWindow):
             if slider is not None:
                 slider.setValue(self.annotation_sizes[name])
         if hasattr(self,'_copy_pdf_selection_shortcut'):
-            self._copy_pdf_selection_shortcut.setEnabled(name == 'Select Text')
+            self._copy_pdf_selection_shortcut.setEnabled(name in ('Select Text','Move'))
+            self._paste_mark_shortcut.setEnabled(name == 'Move')
         if name != 'Select Text':
             for canvas in (getattr(self,'canvas',None),getattr(self,'ref_image',None)):
                 if canvas is not None and hasattr(canvas,'_selection_init'):
@@ -5589,9 +6161,13 @@ class App(QMainWindow):
         for n,b in self.tool_buttons.items():b.setChecked(n==name)
         self.update_tool_icons()
         self.canvas.update()
-        self.canvas.setCursor(Qt.CursorShape.OpenHandCursor if name=='Move' else Qt.CursorShape.IBeamCursor if name=='Select Text' else Qt.CursorShape.CrossCursor)
-        if hasattr(self,'ref_image'):
-            self.ref_image.setCursor(Qt.CursorShape.OpenHandCursor if name=='Move' else Qt.CursorShape.IBeamCursor if name=='Select Text' else Qt.CursorShape.CrossCursor)
+        # Update every page, not only the currently visible page in each pane.
+        cursor = pdf_tool_cursor(name)
+        for canvas in (list(getattr(self, 'student_pages', [])) +
+                       list(getattr(self, 'rubric_pages', [])) +
+                       [getattr(self, 'canvas', None), getattr(self, 'ref_image', None)]):
+            if canvas is not None:
+                canvas.setCursor(cursor)
         if name != 'Eraser' and hasattr(self,'ref_image'):
             self.ref_image.eraser_hover=None
             self.ref_image.update()
@@ -5626,12 +6202,14 @@ class App(QMainWindow):
         self.select_tool('Highlighter')
         self.refresh_color_buttons()
         self.statusBar().showMessage('Selected highlighter colour: '+c,3000)
-    def set_stamp_size(self,v):self.stamp_size=v
-    def set_cross_size(self,v):self.cross_size=v
+    def set_stamp_size(self,v):self._remember_annotation_size("Tick",v)
+    def set_cross_size(self,v):self._remember_annotation_size("Cross",v)
+    def _set_special_symbol_size(self,tool,v):self._remember_annotation_size(tool,v)
     def set_emoji_size(self,v):self.emoji_size=v
     def set_text_size(self,v):
+        if self.tool == "Marks": v = min(18,v)
         self.text_size=v
-        if self.tool in ('Marks','Total Marks'):
+        if self.tool in ('Marks','Section Sum','Sigma Area','Total Marks'):
             self._remember_annotation_size(self.tool,v)
     def set_text_font_size(self,v):
         self.text_font_size=v
@@ -5669,12 +6247,109 @@ class App(QMainWindow):
                 break
     def set_highlighter_size(self,v):self.highlighter_size=float(v)
     def set_opacity(self,v):self.highlight_opacity=v/100
-    def set_eraser_size(self,v):self.eraser_size=float(v)
+    def set_eraser_size(self,v):
+        self.eraser_size=max(5,min(36,int(v)))
+        self.folder_settings.setValue("annotation/size_by_tool/Eraser",self.eraser_size)
     def student_marks_text(self):
         return self.marks_total_label.text().removeprefix('Assignment: ').strip()
 
     def rubric_marks_text(self):
         return self.rubric_total_label.text().removeprefix('Rubric: ').strip()
+
+    def place_area_sum(self,canvas,start,end,rubric):
+        x0,x1=sorted((start[0],end[0])); y0,y1=sorted((start[1],end[1]))
+        scale=canvas.scale if rubric else self.zoom
+        if min(x1-x0,y1-y0)*scale<4: return
+        size=self.annotation_sizes['Sigma Area']
+        x=x0; y=min(y1+2, max(0,canvas.height()/scale-size*1.5))
+        rect=(x0,y0,x1,y1)
+        font=self._preferred_annotation_font('Sigma Area')
+        if rubric:
+            self.record_rubric_action()
+            self.rubric_marks.setdefault(canvas.page_index,[]).append(dict(x=x,y=y,text='0',type='area',size=size,color=self.pen_color,font_family=font,area_rect=rect))
+            self.rubric_dirty=True;self.update_marks_total()
+        else:
+            self.record_action()
+            self.strokes.setdefault(canvas.page_index,[]).append(Stroke('Sigma Area',self.pen_color,float(size),1.0,[(x,y)],'0',font_family=font,area_rect=rect))
+            self.set_dirty(True)
+        self.select_tool('Move')
+        canvas.update()
+
+    def update_area_sums(self):
+        for rubric,pages in ((False,self.strokes),(True,self.rubric_marks)):
+            changed=False
+            for marks in pages.values():
+                parts=[];areas=[]
+                for mark in marks:
+                    if self._annotation_get(mark,'linked_source',''): continue
+                    kind=mark.get('type','part') if rubric else mark.tool
+                    if kind==('part' if rubric else 'Marks'):
+                        try:
+                            value=Decimal(mark['text'] if rubric else mark.text)
+                            if value.is_finite() and value>=0:
+                                x,y=(mark['x'],mark['y']) if rubric else mark.points[0]
+                                parts.append((x,y,value))
+                        except InvalidOperation: pass
+                    elif kind==('area' if rubric else 'Sigma Area'):
+                        areas.append(mark)
+                for mark in areas:
+                    rect=mark.get('area_rect',()) if rubric else mark.area_rect
+                    if len(rect)!=4: continue
+                    x0,y0,x1,y1=rect
+                    total=sum((v for x,y,v in parts if x0<=x<=x1 and y0<=y<=y1),Decimal('0'))
+                    text=format(total.normalize(),'f')
+                    if text!=(mark['text'] if rubric else mark.text):
+                        if rubric: mark['text']=text
+                        else: mark.text=text
+                        changed=True
+            if changed:
+                if rubric:
+                    self.rubric_dirty=True
+                    if hasattr(self,'ref_image'): self.update_all_rubric_pages()
+                else:
+                    self.dirty=True
+                    if hasattr(self,'canvas'): self.update_all_student_pages()
+
+    def update_section_sums(self):
+        self.update_area_sums()
+        # Page order and document-space vertical anchors only. Never include
+        # subtotal stamps or grand total stamps as input values.
+        for rubric, pages in ((False,self.strokes),(True,self.rubric_marks)):
+            entries=[]
+            for page, marks in pages.items():
+                for mark in marks:
+                    if self._annotation_get(mark,'linked_source',''): continue
+                    kind=mark.get('type','part') if rubric else mark.tool
+                    if kind not in (('part','section') if rubric else ('Marks','Section Sum')):
+                        continue
+                    boundary=kind in ('section','Section Sum')
+                    y=float(mark['y'] if rubric else mark.points[0][1])
+                    entries.append((page,y,0 if boundary else 1,mark))
+            entries.sort(key=lambda item:item[:3])
+            subtotal=Decimal('0'); changed=False
+            for page,y,kind,mark in entries:
+                old=mark['text'] if rubric else mark.text
+                if kind==0:
+                    text='['+format(subtotal.normalize(),'f')+']'
+                    subtotal=Decimal('0')
+                    if text!=old:
+                        if rubric: mark['text']=text
+                        else: mark.text=text
+                        changed=True
+                else:
+                    try:
+                        value=Decimal(old)
+                        if value.is_finite() and value>=0: subtotal+=value
+                    except InvalidOperation: pass
+            if changed:
+                if rubric:
+                    self.rubric_dirty=True
+                    if hasattr(self,'ref_image'): self.update_all_rubric_pages()
+                else:
+                    self.dirty=True
+                    if hasattr(self,'canvas'): self.update_all_student_pages()
+
+        self.update_linked_marks()
 
     def update_marks_total(self):
         if not hasattr(self,'marks_total_label'):return
@@ -5682,7 +6357,7 @@ class App(QMainWindow):
         count=0
         for marks in self.strokes.values():
             for mark in marks:
-                if mark.tool=='Marks':
+                if mark.tool=='Marks' and not mark.linked_source:
                     try:
                         number=Decimal(mark.text)
                         if number.is_finite() and number>=0:
@@ -5691,7 +6366,7 @@ class App(QMainWindow):
                     except InvalidOperation:pass
         self.marks_total_label.setText('Assignment: '+format(total.normalize(),'f'))
         self.marks_total_label.setToolTip(f'{count} student marks boxes across all pages')
-        rubric_total=sum((Decimal(m['text']) for marks in self.rubric_marks.values() for m in marks if m.get('type','part')=='part'),Decimal('0'))
+        rubric_total=sum((Decimal(m['text']) for marks in self.rubric_marks.values() for m in marks if m.get('type','part')=='part' and not m.get('linked_source')),Decimal('0'))
         self.rubric_total_label.setText('Rubric: '+format(rubric_total.normalize(),'f'))
         # Synchronise all placed total stamps with their respective document totals.
         # Total stamps are display-only: they never contribute to the sums.
@@ -5701,12 +6376,12 @@ class App(QMainWindow):
         rubric_changed=False
         for marks in self.strokes.values():
             for mark in marks:
-                if mark.tool=='Total Marks' and mark.text!=student_text:
+                if mark.tool=='Total Marks' and not mark.linked_source and mark.text!=student_text:
                     mark.text=student_text
                     student_changed=True
         for marks in self.rubric_marks.values():
             for mark in marks:
-                if mark.get('type')=='total' and mark.get('text')!=rubric_text:
+                if mark.get('type')=='total' and not mark.get('linked_source') and mark.get('text')!=rubric_text:
                     mark['text']=rubric_text
                     rubric_changed=True
         if student_changed:
@@ -5715,6 +6390,7 @@ class App(QMainWindow):
         if rubric_changed:
             if hasattr(self,'ref_image'):self.update_all_rubric_pages()
             self.rubric_dirty=True
+        self.update_section_sums()
 
     def set_dirty(self,value):
         self.update_marks_total()
@@ -6437,7 +7113,7 @@ class App(QMainWindow):
             QMessageBox.warning(self,'Cannot open reference PDF',str(exc));return
         self._cancel_background_render('rubric')
         if self.rubric_doc:self.rubric_doc.close()
-        self.rubric_doc=doc;self.rubric_page=0;self.ref_auto_fit=False;self.rubric_path=path;self.rubric_marks={};self.rubric_strokes={};self.rubric_history=[];self.rubric_future=[];self.rubric_dirty=False;self._rubric_saved_once=False;self.rubric_saved_target=None;self.update_marks_total()
+        self._mark_paste_pending=False;self._mark_clipboard=None;self.rubric_doc=doc;self.rubric_page=0;self.ref_auto_fit=False;self.rubric_path=path;self.rubric_marks={};self.rubric_strokes={};self.rubric_history=[];self.rubric_future=[];self.rubric_dirty=False;self._rubric_saved_once=False;self.rubric_saved_target=None;self.update_marks_total()
         self._clear_page_stack(self.rubric_stack_layout)
         self.rubric_pages=[]
         self.update_actions()
@@ -6455,7 +7131,7 @@ class App(QMainWindow):
             if not self.confirm_close_rubric():return
         self._cancel_background_render('rubric')
         if self.rubric_doc:self.rubric_doc.close()
-        self.rubric_doc=None;self.rubric_page=0;self.rubric_marks={};self.rubric_strokes={};self.rubric_history=[];self.rubric_future=[];self.rubric_dirty=False;self._rubric_saved_once=False;self.rubric_saved_target=None;self.update_marks_total()
+        self._mark_paste_pending=False;self._mark_clipboard=None;self.rubric_doc=None;self.rubric_page=0;self.rubric_marks={};self.rubric_strokes={};self.rubric_history=[];self.rubric_future=[];self.rubric_dirty=False;self._rubric_saved_once=False;self.rubric_saved_target=None;self.update_marks_total()
         self._clear_page_stack(self.rubric_stack_layout)
         self.rubric_pages=[]
         self.rubric_path=None
@@ -6699,7 +7375,8 @@ class App(QMainWindow):
                 if i in keep and old_pix is not None and not old_pix.isNull():
                     preview = old_pix.scaled(width, height,
                         Qt.AspectRatioMode.IgnoreAspectRatio,
-                        Qt.TransformationMode.FastTransformation)
+                        Qt.TransformationMode.SmoothTransformation if i in visible_before
+                        else Qt.TransformationMode.FastTransformation)
                     if rubric:
                         # Do not call RubricCanvas.setPixmap: it finishes editing.
                         QLabel.setPixmap(canvas, preview)
@@ -6737,7 +7414,7 @@ class App(QMainWindow):
             timer.setSingleShot(True)
             self._zoom_settle_timers[side] = timer
             timer.timeout.connect(lambda k=side: self._finish_zoom_preview(k))
-        timer.start(130)
+        timer.start(90)
         return True
 
     def _finish_zoom_preview(self, side):
@@ -6988,7 +7665,14 @@ class App(QMainWindow):
                 painter.translate(x, y)
                 painter.rotate(angle)
                 painter.translate(-x, -y)
-            if mark.get('type') == 'text':
+            if mark.get('type') == 'area':
+                annotation = Stroke('Sigma Area', mark.get('color', self.pen_color),
+                                    float(mark.get('size', self.text_size)), 1.0,
+                                    [(float(mark['x']), float(mark['y']))],
+                                    mark.get('text', '0'),
+                                    font_family=mark.get('font_family', 'Segoe UI'))
+                self.canvas.draw_symbol(painter, annotation, scale)
+            elif mark.get('type') == 'text':
                 annotation = Stroke('Text', mark.get('color', self.pen_color),
                                     float(mark.get('size', self.text_size)), 1.0,
                                     [(float(mark['x']), float(mark['y']))],
@@ -7069,6 +7753,9 @@ class App(QMainWindow):
         def rotated_point(x, y):
             return ((old_height-y, x) if degrees == 90 else (y, old_width-x))
         for mark in self.rubric_marks.get(self.rubric_page, []):
+            if mark.get('area_rect'):
+                x0,y0,x1,y1=mark['area_rect'];a,b=rotated_point(x0,y0),rotated_point(x1,y1)
+                mark['area_rect']=(min(a[0],b[0]),min(a[1],b[1]),max(a[0],b[0]),max(a[1],b[1]))
             mark['x'], mark['y'] = rotated_point(float(mark['x']), float(mark['y']))
             mark['angle'] = (float(mark.get('angle', 0)) + degrees) % 360
         for stroke in self.rubric_strokes.get(self.rubric_page, []):
@@ -7079,10 +7766,11 @@ class App(QMainWindow):
                 stroke.angle = (getattr(stroke, 'angle', 0) + degrees) % 360
                 continue
             stroke.points = [rotated_point(x, y) for x, y in stroke.points]
-            if stroke.tool in ('Tick', 'Cross', 'Text', 'Marks', 'Total Marks', 'Emoji', 'Exclamation', 'Question', 'Star'):
+            if stroke.tool in ('Tick', 'Cross', 'Text', 'Marks', 'Section Sum', 'Sigma Area', 'Total Marks', 'Emoji', 'Exclamation', 'Question', 'Star'):
                 stroke.angle = (getattr(stroke, 'angle', 0) + degrees) % 360
         page.set_rotation((page.rotation + degrees) % 360)
         self.rubric_dirty = True
+        self.update_section_sums()
         self._refresh_rotated_page('rubric', self.rubric_page)
         direction = 'clockwise' if degrees == 90 else 'counterclockwise'
         self.statusBar().showMessage(f'Rotated rubric page 90° {direction}. Save to keep its orientation.', 4000)
@@ -7276,13 +7964,16 @@ class App(QMainWindow):
             QMessageBox.critical(self, 'Cannot save rubric', str(exc))
             return None
 
-    def scale_rubric_zoom(self, factor):
+    def scale_rubric_zoom(self, factor, steps=1):
         if not self.rubric_doc:return
         if self.ref_auto_fit:
             page=self.rubric_doc[self.rubric_page]
             self.ref_zoom=min(3.50,max(.3,(self.ref_scroll.viewport().width()-20)/page.rect.width))
         self.ref_auto_fit=False
-        self.ref_zoom=max(.3,min(3.50,self.ref_zoom*factor))
+        target = self._next_manual_zoom(self.ref_zoom, 1 if factor > 1 else -1, steps)
+        if abs(target - self.ref_zoom) < 1e-9:
+            return
+        self.ref_zoom = target
         if not self._zoom_existing_pages('rubric'):
             self.render_rubric()
         else:
@@ -7311,17 +8002,22 @@ class App(QMainWindow):
         except Exception as exc:QMessageBox.critical(self,'Open failed',str(exc));return
         self._cancel_background_render('student')
         if self.doc:self.doc.close()
-        self.doc=doc;self.path=path;self.page_index=0;self.strokes={};self.history=[];self.future=[];self._student_saved_once=False
+        self._mark_paste_pending=False;self._mark_clipboard=None;self.doc=doc;self.path=path;self.page_index=0;self.strokes={};self.history=[];self.future=[];self._student_saved_once=False
         if hasattr(self,'saved_target'):delattr(self,'saved_target')
         self.set_dirty(False)
         self._update_document_heading('student')
         self._clear_page_stack(self.student_stack_layout)
         self.student_pages=[]
-        self.refresh_thumbs();self.set_shared_initial_zoom();self.update_actions()
-        # Opening/replacing a PDF while already split must fit and centre it too,
-        # not only when the user first clicks the Split View button.
+        self.refresh_thumbs()
+        # In Split View, establish the final pane geometry before the first
+        # raster is displayed, rather than rendering and immediately refitting.
+        self._student_initial_sharp_render = self.split_mode
         if self.split_mode:
+            self._update_page_stack_width('student')
             self._schedule_split_width_fit()
+        else:
+            self.set_shared_initial_zoom()
+        self.update_actions()
         self.statusBar().showMessage('Draw with your stylus or mouse. Save updates the opened PDF; Save As makes a separate copy.')
         QTimer.singleShot(0, self._update_empty_background_branding)
     def close_student_pdf(self):
@@ -7333,8 +8029,11 @@ class App(QMainWindow):
             return
         self._cancel_background_render('student')
         self.doc.close()
+        self._mark_paste_pending=False
+        self._mark_clipboard=None
         self.doc=None
         self.path=None
+        self._student_initial_sharp_render = False
         self._student_saved_once=False
         self._update_document_heading('student')
         self.page_index=0
@@ -7444,6 +8143,7 @@ class App(QMainWindow):
     def _student_canvas_for_page(self, index):
         page = self.doc[index]
         canvas = PageCanvas(self, index)
+        canvas._suppress_marks_click = False
         canvas.installEventFilter(self)
         canvas.setStyleSheet('background:white;')
         canvas.setFixedSize(max(1, round(page.rect.width*self.zoom)),
@@ -7486,14 +8186,20 @@ class App(QMainWindow):
         self.student_zoom_label.setText(f'{round(self.zoom*100)}%');self._refresh_shared_header()
         if self.split_mode:
             QTimer.singleShot(0, self.center_tools_panel)
+        sharp_initial = getattr(self, '_student_initial_sharp_render', False)
+        self._student_initial_sharp_render = False
         if self.page_index == 0:
             try:
-                preview_scale = min(self.zoom, .55)
+                # A newly opened right-pane PDF must start at its fitted
+                # resolution. Leave existing Single View and zoom behaviour alone.
+                preview_scale = self.zoom if sharp_initial else min(self.zoom, .55)
                 preview = qt_pixmap(self.doc[0], preview_scale)
-                canvas.paper = preview.scaled(canvas.size(),
+                canvas.paper = preview if sharp_initial else preview.scaled(canvas.size(),
                     Qt.AspectRatioMode.IgnoreAspectRatio,
                     Qt.TransformationMode.FastTransformation)
                 canvas.update()
+                if sharp_initial:
+                    self._remember_rendered_page('student', 0)
                 self._preview_pending['student'] = preview_scale < self.zoom
             except Exception:
                 pass
@@ -7578,11 +8284,16 @@ class App(QMainWindow):
                     self.ref_zoom_label.setText(f'{round(self.ref_zoom*100)}%')
         self._refresh_shared_header()
 
-    def scale_zoom(self,factor):self.set_zoom(self.zoom*factor)
-    def set_zoom(self,z,auto_fit=False):
+    def scale_zoom(self, factor, steps=1):
+        if not self.doc:
+            return
+        target = self._next_manual_zoom(self.zoom, 1 if factor > 1 else -1, steps)
+        if abs(target - self.zoom) > 1e-9:
+            self.set_zoom(target, manual=True)
+    def set_zoom(self,z,auto_fit=False,manual=False):
         if not self.doc:return
         self.student_auto_fit_width=auto_fit
-        self.zoom=max(.3,min(3.50,z))
+        self.zoom=max(.25,min(5.0,z)) if manual else max(.3,min(3.50,z))
         if not self._zoom_existing_pages('student'):
             self.render()
         self.student_zoom_label.setText(f'{round(self.zoom*100)}%');self._refresh_shared_header()
@@ -7611,8 +8322,11 @@ class App(QMainWindow):
                 mark.points[0] = (cx - mark.text_width / 2, cy - mark.size / 2)
                 mark.angle = (getattr(mark, 'angle', 0) + degrees) % 360
                 continue
+            if mark.area_rect:
+                x0,y0,x1,y1=mark.area_rect;a,b=rotated_point(x0,y0),rotated_point(x1,y1)
+                mark.area_rect=(min(a[0],b[0]),min(a[1],b[1]),max(a[0],b[0]),max(a[1],b[1]))
             mark.points = [rotated_point(x, y) for x, y in mark.points]
-            if mark.tool in ('Tick', 'Cross', 'Text', 'Marks', 'Total Marks', 'Emoji', 'Exclamation', 'Question', 'Star'):
+            if mark.tool in ('Tick', 'Cross', 'Text', 'Marks', 'Section Sum', 'Sigma Area', 'Total Marks', 'Emoji', 'Exclamation', 'Question', 'Star'):
                 mark.angle = (getattr(mark, 'angle', 0) + degrees) % 360
         page.set_rotation((page.rotation + degrees) % 360)
         self.set_dirty(True)
@@ -7755,6 +8469,12 @@ class App(QMainWindow):
             self.student_action_buttons['Redo'].setEnabled(bool(self.future))
             self.student_action_buttons['Rotate CW'].setEnabled(self.doc is not None)
             self.student_action_buttons['Rotate CCW'].setEnabled(self.doc is not None)
+        for attr, loaded in (('student_bottom_save', self.doc is not None),
+                             ('student_bottom_save_as', self.doc is not None),
+                             ('rubric_bottom_save', self.rubric_doc is not None),
+                             ('rubric_bottom_save_as', self.rubric_doc is not None)):
+            if hasattr(self, attr):
+                getattr(self, attr).setEnabled(loaded)
         if hasattr(self,'ref_close'):
             self.ref_close.setEnabled(self.rubric_doc is not None)
         if hasattr(self,'ref_file_buttons'):
