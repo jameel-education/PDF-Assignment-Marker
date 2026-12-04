@@ -1,5 +1,32 @@
 
-# PDF Assignment Marker — Release Notes
+# PDF Assignment Marker – Release Notes
+
+## Version 11.1.3 — 5 December 2026
+
+This maintenance update introduces new marks calculation tools, improved keyboard shortcuts, and fixes to enhance the PDF marking experience.
+
+### New Features
+- **Section Sum (ΣS):** Calculates subtotals for consecutive groups of Part Marks, including sections and questions with multiple subparts.
+- **Area Sum (ΣA):** Calculates the total of Part Marks within a selected area.
+- **Automatic Recalculation:** Subtotals update when relevant marks or subtotal boundaries are moved.
+
+### Keyboard Shortcuts
+- **V** — Tick
+- **B** — Part Marks
+- **N** — Cross
+- **M** — Section Sum (ΣS)
+- **Ctrl+M** — Area Sum (ΣA)
+
+### Improvements and Fixes
+- Improved numerical entry for Part Marks, including decimal values.
+- Corrected cursor behaviour when navigating PDF pages.
+- Fixed initial display clarity in the right-hand Split View panel.
+- Improved consistency of marking tools and saving operations in Split View.
+- Updated built-in Help and keyboard shortcut instructions.
+
+---
+
+## Version 11.1.2 — Enhanced Text Formatting and Multilingual Support
 
 ## Version 11.1.2 — Enhanced Text Formatting and Multilingual Support
 
