@@ -1,3 +1,32 @@
+# PDF Assignment Marker v11.1.3
+
+## What's New in v11.1.3 — Improved Marking and Calculation Tools (2026)
+
+Version 11.1.3 introduces improved marking workflows, additional subtotal calculations, and keyboard shortcuts to help teachers assess PDF assignments more efficiently.
+
+### New and Improved Features
+
+- **Section Sum (ΣS):** Automatically calculates subtotals for consecutive groups of Part Marks. Useful for sections, individual questions with multiple subparts, and other continuous assessment groups.
+- **Area Sum (ΣA):** Calculates marks within a selected area and displays the subtotal in a rectangular box.
+- **Improved Part Marks:** Faster numerical entry, supporting whole numbers and decimal values.
+- **Keyboard Shortcuts:** V = Tick, B = Part Marks, N = Cross, M = Section Sum, and Ctrl+M = Area Sum.
+- **Automatic Recalculation:** Subtotals update when relevant Part Marks or subtotal boundaries change.
+- **Split View Improvements:** Consistent marking controls and independent saving for both PDF documents.
+- **Updated Help:** Revised instructions and keyboard shortcuts.
+
+### Download v11.1.3
+
+- [Windows Installer](https://github.com/jameel-education/PDF-Assignment-Marker/releases/tag/v11.1.3)
+- [Portable ZIP](https://github.com/jameel-education/PDF-Assignment-Marker/releases/tag/v11.1.3)
+- [PDF User Guide v11.1.3](https://github.com/jameel-education/PDF-Assignment-Marker/blob/main/docs/PDF_Assignment_Marker_v11.1.3_User_Guide.pdf)
+
+PDF Assignment Marker is free and open-source software for Windows.
+
+Also available on the [Microsoft Store](https://apps.microsoft.com/detail/9P7H58WB0L94).
+
+---
+
+
 # PDF Assignment Marker v11.1.2
 
 ## What's New in v11.1.2 — Enhanced Text Formatting and Multilingual Support (2026)
